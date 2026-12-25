@@ -64,4 +64,6 @@ dependencies {
     debugImplementation("androidx.compose.ui:ui-tooling")
 
     testImplementation("junit:junit:4.13.2")
+    // 单元测试在 JVM 上运行，用它提供与 Android 内置 org.json 兼容的真实实现。
+    testImplementation("org.json:json:20260814")
 }

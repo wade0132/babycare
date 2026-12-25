@@ -110,6 +110,7 @@ fun AppRoot(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 vm.refresh()
+                vm.syncIfEnabled()
                 notificationGranted = hasNotificationPermission(context)
             }
         }
@@ -138,6 +139,15 @@ fun AppRoot(
         while (true) {
             delay(20_000L)
             vm.tick()
+        }
+    }
+
+    // 启动后立即同步一次；在前台期间每 30 秒检查一次云端，及时拿到其他设备的新记录
+    LaunchedEffect(Unit) {
+        vm.syncIfEnabled(throttleMs = 0L)
+        while (true) {
+            delay(30_000L)
+            vm.syncIfEnabled(throttleMs = 20_000L)
         }
     }
 
@@ -270,7 +280,14 @@ fun AppRoot(
                     onSetInterval = { minutes -> vm.setIntervalMinutes(minutes) },
                     onRequestNotificationPermission = requestNotificationPermission,
                     onSendTestNotification = { vm.sendTestNotification() },
-                    onClearAll = { vm.clearAllRecords() }
+                    onClearAll = { vm.clearAllRecords() },
+                    syncState = vm.syncState,
+                    onSaveSyncConfig = { username, password, enabled ->
+                        vm.updateSyncConfig(username, password, enabled)
+                    },
+                    onSyncNow = { username, password ->
+                        vm.updateSyncConfig(username, password, enabled = true, andSync = true)
+                    }
                 )
             }
         }

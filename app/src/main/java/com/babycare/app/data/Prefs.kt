@@ -9,7 +9,13 @@ data class AppSettings(
     val reminderEnabled: Boolean = true,
     val intervalMinutes: Int = 180,
     val nextReminderAt: Long = 0L,
-    val adDoneDate: String = ""
+    val adDoneDate: String = "",
+    /** 是否开启坚果云 WebDAV 多端同步。 */
+    val syncEnabled: Boolean = false,
+    /** 坚果云账号（邮箱）。 */
+    val syncUsername: String = "",
+    /** 本机是否已有可解密的应用密码（密文由 Android Keystore 保护，不暴露明文）。 */
+    val syncHasPassword: Boolean = false
 ) {
     companion object {
         const val DEFAULT_BABY_NAME = "小芽"
@@ -18,8 +24,18 @@ data class AppSettings(
     }
 }
 
+/** 上次同步的结果信息（与宝宝信息分开存储，避免同步状态刷新覆盖设置）。 */
+data class SyncMeta(
+    val lastSuccessAt: Long = 0L,
+    val lastAttemptAt: Long = 0L,
+    val lastError: String = "",
+    val lastErrorAt: Long = 0L
+)
+
 class Prefs(context: Context) {
-    private val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val appContext = context.applicationContext
+    private val sp = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val secrets = SecretStore(appContext)
 
     fun load(): AppSettings = AppSettings(
         babyName = sp.getString(KEY_BABY_NAME, AppSettings.DEFAULT_BABY_NAME)?.takeIf { it.isNotBlank() }
@@ -30,7 +46,10 @@ class Prefs(context: Context) {
         intervalMinutes = sp.getInt(KEY_INTERVAL, 180)
             .coerceIn(AppSettings.MIN_INTERVAL, AppSettings.MAX_INTERVAL),
         nextReminderAt = sp.getLong(KEY_NEXT_REMINDER, 0L),
-        adDoneDate = sp.getString(KEY_AD_DONE_DATE, "") ?: ""
+        adDoneDate = sp.getString(KEY_AD_DONE_DATE, "") ?: "",
+        syncEnabled = sp.getBoolean(KEY_SYNC_ENABLED, false),
+        syncUsername = sp.getString(KEY_SYNC_USERNAME, "") ?: "",
+        syncHasPassword = secrets.hasUsablePassword()
     )
 
     fun save(settings: AppSettings) {
@@ -42,6 +61,45 @@ class Prefs(context: Context) {
             .putInt(KEY_INTERVAL, settings.intervalMinutes)
             .putLong(KEY_NEXT_REMINDER, settings.nextReminderAt)
             .putString(KEY_AD_DONE_DATE, settings.adDoneDate)
+            .putBoolean(KEY_SYNC_ENABLED, settings.syncEnabled)
+            .putString(KEY_SYNC_USERNAME, settings.syncUsername)
+            .apply()
+    }
+
+    /** 只更新同步开关与账号，不触碰提醒等其他设置。 */
+    fun saveSyncConfig(username: String, enabled: Boolean) {
+        sp.edit()
+            .putString(KEY_SYNC_USERNAME, username)
+            .putBoolean(KEY_SYNC_ENABLED, enabled)
+            .apply()
+    }
+
+    /** 加密保存应用密码；失败返回 false（不会退化为明文）。 */
+    fun saveSyncPassword(password: String): Boolean = secrets.savePassword(password)
+
+    fun loadSyncPassword(): String? = secrets.loadPassword()
+
+    fun loadSyncMeta(): SyncMeta = SyncMeta(
+        lastSuccessAt = sp.getLong(KEY_SYNC_LAST_SUCCESS_AT, 0L),
+        lastAttemptAt = sp.getLong(KEY_SYNC_LAST_ATTEMPT_AT, 0L),
+        lastError = sp.getString(KEY_SYNC_LAST_ERROR, "") ?: "",
+        lastErrorAt = sp.getLong(KEY_SYNC_LAST_ERROR_AT, 0L)
+    )
+
+    fun recordSyncSuccess(at: Long) {
+        sp.edit()
+            .putLong(KEY_SYNC_LAST_ATTEMPT_AT, at)
+            .putLong(KEY_SYNC_LAST_SUCCESS_AT, at)
+            .putString(KEY_SYNC_LAST_ERROR, "")
+            .putLong(KEY_SYNC_LAST_ERROR_AT, 0L)
+            .apply()
+    }
+
+    fun recordSyncFailure(at: Long, message: String) {
+        sp.edit()
+            .putLong(KEY_SYNC_LAST_ATTEMPT_AT, at)
+            .putString(KEY_SYNC_LAST_ERROR, message)
+            .putLong(KEY_SYNC_LAST_ERROR_AT, at)
             .apply()
     }
 
@@ -61,5 +119,11 @@ class Prefs(context: Context) {
         const val KEY_NEXT_REMINDER = "next_reminder_at"
         const val KEY_AD_DONE_DATE = "ad_done_date"
         const val KEY_ASKED_NOTIFICATION = "asked_notification"
+        const val KEY_SYNC_ENABLED = "sync_enabled"
+        const val KEY_SYNC_USERNAME = "sync_username"
+        const val KEY_SYNC_LAST_SUCCESS_AT = "sync_last_success_at"
+        const val KEY_SYNC_LAST_ATTEMPT_AT = "sync_last_attempt_at"
+        const val KEY_SYNC_LAST_ERROR = "sync_last_error"
+        const val KEY_SYNC_LAST_ERROR_AT = "sync_last_error_at"
     }
 }

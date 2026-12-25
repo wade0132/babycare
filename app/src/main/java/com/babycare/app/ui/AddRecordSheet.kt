@@ -200,10 +200,16 @@ fun AddRecordSheet(
         RecordType.BOTTLE_BREAST, RecordType.FORMULA ->
             if ((amountText.toIntOrNull() ?: 0) <= 0) "请填写奶量（ml）" else null
         RecordType.SLEEP -> if (endTime <= startTime) "醒来时间需要晚于入睡时间" else null
-        RecordType.GROWTH ->
-            if (weightText.toDoubleOrNull() == null && heightText.toDoubleOrNull() == null) {
-                "请至少填写体重或身高"
-            } else null
+        RecordType.GROWTH -> {
+            val weight = weightText.toDoubleOrNull()
+            val height = heightText.toDoubleOrNull()
+            when {
+                weightText.isNotBlank() && (weight == null || !weight.isFinite()) -> "请填写正确的体重（kg）"
+                heightText.isNotBlank() && (height == null || !height.isFinite()) -> "请填写正确的身高（cm）"
+                weight == null && height == null -> "请至少填写体重或身高"
+                else -> null
+            }
+        }
         RecordType.NOTE -> if (note.isBlank()) "请填写随记内容" else null
         else -> null
     }

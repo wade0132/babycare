@@ -23,6 +23,10 @@ object Fmt {
 
     fun date(date: LocalDate): String = date.format(dateTimeFmt)
 
+    /** 「2026-12-25 03:20」样式的完整时间，用于同步状态等。 */
+    fun dateTime(ms: Long): String =
+        Instant.ofEpochMilli(ms).atZone(zone).format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
+
     fun dateShort(date: LocalDate): String = "${date.monthValue}月${date.dayOfMonth}日"
 
     fun weekday(date: LocalDate): String = when (date.dayOfWeek) {

@@ -22,7 +22,13 @@ data class Record(
     val weightKg: Double? = null,
     val heightCm: Double? = null,
     val note: String? = null,
-    val caregiver: String? = null
+    val caregiver: String? = null,
+    /** 跨设备稳定 ID（UUID），由仓库层在首次入库时生成，不随编辑变化。 */
+    val uid: String = "",
+    /** 记录最后一次修改时间（毫秒时间戳），用于多端合并时「较新者胜出」。 */
+    val updatedAt: Long = 0L,
+    /** 软删除标记：删除只打标记并参与同步，合并时不会物理删除本机任何行。 */
+    val deleted: Boolean = false
 )
 
 enum class RecordType(
@@ -47,6 +53,10 @@ enum class RecordType(
 
         fun fromName(name: String): RecordType =
             entries.firstOrNull { it.name == name } ?: NOTE
+
+        /** 严格解析（同步数据用）：未知类型返回 null，避免把未来版本的新类型误当作随记。 */
+        fun fromNameOrNull(name: String): RecordType? =
+            entries.firstOrNull { it.name == name }
     }
 }
 

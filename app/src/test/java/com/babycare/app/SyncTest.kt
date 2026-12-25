@@ -1,0 +1,833 @@
+package com.babycare.app
+
+import com.babycare.app.data.RecordType
+import com.babycare.app.data.RemoteFile
+import com.babycare.app.data.RemoteStore
+import com.babycare.app.data.SyncCodec
+import com.babycare.app.data.SyncErrorKind
+import com.babycare.app.data.SyncException
+import com.babycare.app.data.SyncFormatException
+import com.babycare.app.data.SyncLocalStore
+import com.babycare.app.data.SyncMerge
+import com.babycare.app.data.SyncRecord
+import com.babycare.app.sync.SyncEngine
+import com.babycare.app.sync.WebDavClient
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.Base64
+import java.util.concurrent.atomic.AtomicInteger
+
+class SyncTest {
+
+    // ------------------------------------------------------------------ 测试替身
+
+    private fun rec(
+        uid: String,
+        updatedAt: Long,
+        deleted: Boolean = false,
+        type: RecordType = RecordType.FORMULA,
+        startTime: Long = 1_000L,
+        amountMl: Int? = 120,
+        note: String? = null
+    ) = SyncRecord(
+        uid = uid,
+        type = type,
+        startTime = startTime,
+        amountMl = amountMl,
+        note = note,
+        updatedAt = updatedAt,
+        deleted = deleted
+    )
+
+    private class MemoryLocalStore(initial: List<SyncRecord> = emptyList()) : SyncLocalStore {
+        val rows = LinkedHashMap<String, SyncRecord>()
+
+        init {
+            initial.forEach { rows[it.uid] = it }
+        }
+
+        override fun loadAllForSync(): List<SyncRecord> = rows.values.toList()
+
+        override fun applyMergedForSync(records: List<SyncRecord>): Int {
+            var changed = 0
+            for (r in records) {
+                val old = rows[r.uid]
+                if (old == null) {
+                    rows[r.uid] = r
+                    changed++
+                } else {
+                    val winner = SyncMerge.winner(old, r)
+                    if (winner != old) {
+                        rows[r.uid] = winner
+                        changed++
+                    }
+                }
+            }
+            return changed
+        }
+    }
+
+    private class FakeRemote(var content: ByteArray? = null, var etag: String? = null) : RemoteStore {
+        var fetchFailure: SyncException? = null
+        var uploadFailure: SyncException? = null
+        var beforeUpload: (() -> Unit)? = null
+        var fetchCount = 0
+        val uploadContents = ArrayList<ByteArray>()
+
+        override fun fetch(): RemoteFile? {
+            fetchCount++
+            fetchFailure?.let { throw it }
+            val c = content ?: return null
+            return RemoteFile(c, etag)
+        }
+
+        override fun upload(content: ByteArray, etag: String?, ifMissing: Boolean): String? {
+            uploadContents.add(content)
+            beforeUpload?.invoke()
+            uploadFailure?.let { throw it }
+            if (etag != null && etag != this.etag) {
+                throw SyncException(SyncErrorKind.CONFLICT, "etag mismatch 412", true)
+            }
+            if (ifMissing && this.content != null) {
+                throw SyncException(SyncErrorKind.CONFLICT, "already exists 412", true)
+            }
+            this.content = content
+            this.etag = "etag-${uploadContents.size}"
+            return this.etag
+        }
+
+        fun decoded(): List<SyncRecord> = SyncCodec.decode(String(content!!, Charsets.UTF_8))
+    }
+
+    // ------------------------------------------------------------------ 合并规则
+
+    @Test
+    fun merge_keepsUnionOfBothSides_andPicksNewestByUpdatedAt() {
+        val local = listOf(rec("a", 100, amountMl = 100), rec("local-only", 100))
+        val remote = listOf(rec("a", 200, amountMl = 150), rec("remote-only", 100))
+
+        val merged = SyncMerge.merge(local, remote).associateBy { it.uid }
+
+        assertEquals(setOf("a", "local-only", "remote-only"), merged.keys)
+        assertEquals(150, merged.getValue("a").amountMl)
+        assertEquals(200L, merged.getValue("a").updatedAt)
+        // 交换两边的顺序、或把并集再合并一次，结果都完全相同（可交换、幂等、收敛）
+        assertEquals(SyncMerge.merge(local, remote), SyncMerge.merge(remote, local))
+        val once = SyncMerge.merge(local, remote)
+        assertEquals(once, SyncMerge.merge(local, once))
+        assertEquals(once, SyncMerge.merge(remote, once))
+    }
+
+    @Test
+    fun merge_localNewerWinsOverOlderRemoteVersion() {
+        val local = listOf(rec("a", 500, amountMl = 180, note = "本机新修改"))
+        val remote = listOf(rec("a", 300, amountMl = 90, note = "云端旧值"))
+        val winner = SyncMerge.merge(local, remote).single()
+        assertEquals(180, winner.amountMl)
+        assertEquals("本机新修改", winner.note)
+    }
+
+    @Test
+    fun merge_newerTombstoneHidesRecordButRecordsRemainInUnion() {
+        val local = listOf(rec("a", 100))
+        val remote = listOf(rec("a", 300, deleted = true))
+        val merged = SyncMerge.merge(local, remote).single()
+        assertTrue(merged.deleted)
+        assertEquals(300L, merged.updatedAt)
+        // 并集仍然包含这条记录（只是被 tombstone 遮盖），不会被物理丢弃
+        assertEquals(1, SyncMerge.merge(local, remote).size)
+    }
+
+    @Test
+    fun merge_olderTombstoneDoesNotOverrideNewerEdit() {
+        val local = listOf(rec("a", 500, amountMl = 160, deleted = false))
+        val remote = listOf(rec("a", 400, deleted = true))
+        val winner = SyncMerge.merge(local, remote).single()
+        assertFalse(winner.deleted)
+        assertEquals(160, winner.amountMl)
+    }
+
+    @Test
+    fun merge_equalTimestamp_isDeterministicAndOrderIndependent() {
+        val x = rec("same", 777, amountMl = 120, note = "甲")
+        val y = rec("same", 777, amountMl = 150, note = "乙")
+        val xy = SyncMerge.merge(listOf(x), listOf(y))
+        val yx = SyncMerge.merge(listOf(y), listOf(x))
+        assertEquals(xy, yx)
+        val winner = xy.single()
+        assertTrue(winner == x || winner == y)
+        // 再次合并仍然稳定
+        assertEquals(xy, SyncMerge.merge(listOf(winner), listOf(x, y)))
+
+        // 同一时间戳下删除优先（确定性）
+        val edit = rec("tie", 900, deleted = false)
+        val tomb = rec("tie", 900, deleted = true)
+        assertTrue(SyncMerge.merge(listOf(edit), listOf(tomb)).single().deleted)
+        assertTrue(SyncMerge.merge(listOf(tomb), listOf(edit)).single().deleted)
+    }
+
+    @Test
+    fun merge_duplicateUidWithinRemotePayload_isHandledDeterministically() {
+        val local = emptyList<SyncRecord>()
+        val remote = listOf(rec("d", 100, amountMl = 100), rec("d", 200, amountMl = 200))
+        assertEquals(200, SyncMerge.merge(local, remote).single().amountMl)
+    }
+
+    // ------------------------------------------------------------------ JSON 编解码
+
+    @Test
+    fun codec_roundTripsAllFieldsUnicodeAndTombstones() {
+        val records = listOf(
+            SyncRecord(
+                uid = "u1", type = RecordType.FORMULA, startTime = 1_700_000_000_000L,
+                amountMl = 120, note = "备注 \"引号\"\n换行 & 表情 🍼", caregiver = "妈妈",
+                weightKg = 6.35, heightCm = 62.5, updatedAt = 123L, deleted = false
+            ),
+            SyncRecord(
+                uid = "u2", type = RecordType.SLEEP, startTime = 1_700_000_100_000L,
+                endTime = 1_700_005_100_000L, note = null, updatedAt = 456L, deleted = true
+            ),
+            SyncRecord(
+                uid = "u3", type = RecordType.BREAST, startTime = 3000L, durationMin = 15,
+                subtype = "左侧", updatedAt = 789L
+            ),
+            SyncRecord(
+                uid = "u4", type = RecordType.SOLID, startTime = 4000L, foodType = "米粉",
+                foodName = "南瓜泥", updatedAt = 790L
+            ),
+            SyncRecord(
+                uid = "u5", type = RecordType.DIAPER, startTime = 5000L, subtype = "小便",
+                updatedAt = 791L
+            ),
+            SyncRecord(
+                uid = "u6", type = RecordType.GROWTH, startTime = 6000L, weightKg = 8.0,
+                heightCm = 70.5, updatedAt = 792L
+            ),
+            SyncRecord(
+                uid = "u7", type = RecordType.NOTE, startTime = 7000L, note = "随记",
+                updatedAt = 793L
+            )
+        )
+        val encoded = SyncCodec.encode(records, now = 999L)
+        val decoded = SyncCodec.decode(encoded)
+        assertEquals(records.sortedBy { it.uid }, decoded)
+    }
+
+    @Test
+    fun codec_preservesEmptyStringDistinctFromNull() {
+        val r = SyncRecord(
+            uid = "u-empty", type = RecordType.FORMULA, startTime = 1L, amountMl = 0,
+            note = "", caregiver = null, updatedAt = 5L
+        )
+        val decoded = SyncCodec.decode(SyncCodec.encode(listOf(r))).single()
+        assertEquals("", decoded.note)
+        assertNull(decoded.caregiver)
+        assertEquals(0, decoded.amountMl)
+    }
+
+    @Test
+    fun codec_rejectsInvalidOrIncompatiblePayloads() {
+        val badInputs = listOf(
+            "",
+            "not json",
+            "[]",
+            "{}",
+            """{"schemaVersion":2,"records":[]}""",
+            """{"schemaVersion":"1","records":[]}""",
+            """{"schemaVersion":1}""",
+            """{"schemaVersion":1,"records":{}}""",
+            """{"schemaVersion":1,"records":[{"uid":"a","type":"FORMULA"}]}""",
+            """{"schemaVersion":1,"records":[{"uid":"","type":"FORMULA","startTime":1}]}""",
+            """{"schemaVersion":1,"records":[{"uid":"a","type":"CRYING","startTime":1}]}""",
+            """{"schemaVersion":1,"records":[{"uid":"a","type":"FORMULA","startTime":"yesterday"}]}""",
+            """{"schemaVersion":1,"records":[{"uid":"a","type":"FORMULA","startTime":1,"updatedAt":"x"}]}""",
+            """{"schemaVersion":1,"records":[{"uid":"a","type":"FORMULA","startTime":1,"deleted":"yes"}]}""",
+            """{"schemaVersion":1,"records":[{"uid":"a","type":"FORMULA","startTime":1,"amountMl":"120"}]}""",
+            """{"schemaVersion":1,"records":["oops"]}"""
+        )
+        for (input in badInputs) {
+            try {
+                SyncCodec.decode(input)
+                fail("应当拒绝非法输入：$input")
+            } catch (_: SyncFormatException) {
+                // 预期
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ 同步引擎
+
+    @Test
+    fun engine_remoteMissing_createsRemoteFromLocal() {
+        val localStore = MemoryLocalStore(listOf(rec("a", 100)))
+        val remote = FakeRemote()
+        val result = SyncEngine(localStore, remote) { 5_000L }.run()
+
+        assertTrue(result.uploaded)
+        assertTrue(result.remoteExisted.not())
+        assertEquals(1, result.uploadAttempts)
+        assertEquals(0, result.localChanged)
+        val remoteRecords = remote.decoded()
+        assertEquals(listOf("a"), remoteRecords.map { it.uid })
+        assertEquals(1, localStore.rows.size)
+    }
+
+    @Test
+    fun engine_remoteNewer_pullsIntoLocalWithoutUpload() {
+        val localStore = MemoryLocalStore(listOf(rec("a", 100, amountMl = 90)))
+        val remote = FakeRemote(
+            content = SyncCodec.encode(listOf(rec("a", 200, amountMl = 150), rec("b", 200))).toByteArray(),
+            etag = "e1"
+        )
+        val result = SyncEngine(localStore, remote) { 5_000L }.run()
+
+        assertFalse(result.uploaded)
+        assertTrue(remote.uploadContents.isEmpty())
+        assertEquals(2, result.localChanged) // 新增 b + 更新 a
+        assertEquals(150, localStore.rows.getValue("a").amountMl)
+        assertEquals(200L, localStore.rows.getValue("a").updatedAt)
+        assertNotNull(localStore.rows["b"])
+        assertEquals(2, result.activeRecordCount)
+    }
+
+    @Test
+    fun engine_localNewerAndLocalOnlyRecords_uploadsUnionWithoutDroppingAnything() {
+        val localStore = MemoryLocalStore(
+            listOf(
+                rec("shared", 500, amountMl = 180),
+                rec("local-only", 600, amountMl = 60)
+            )
+        )
+        val remote = FakeRemote(
+            content = SyncCodec.encode(listOf(rec("shared", 300, amountMl = 90), rec("remote-only", 400))).toByteArray(),
+            etag = "e1"
+        )
+        val result = SyncEngine(localStore, remote) { 5_000L }.run()
+
+        assertTrue(result.uploaded)
+        assertEquals(1, result.localChanged) // 仅新增 remote-only
+        val merged = remote.decoded().associateBy { it.uid }
+        assertEquals(setOf("shared", "local-only", "remote-only"), merged.keys)
+        assertEquals(180, merged.getValue("shared").amountMl)
+        assertEquals(500L, merged.getValue("shared").updatedAt)
+        // 本机原有两条记录完全保留
+        assertEquals(180, localStore.rows.getValue("shared").amountMl)
+        assertNotNull(localStore.rows["local-only"])
+        assertNotNull(localStore.rows["remote-only"])
+    }
+
+    @Test
+    fun engine_remoteContentEqualsMergedUnion_skipsUpload() {
+        val localStore = MemoryLocalStore(listOf(rec("a", 100), rec("b", 200, amountMl = 80)))
+        val remote = FakeRemote(
+            content = SyncCodec.encode(listOf(rec("b", 200, amountMl = 80), rec("a", 100))).toByteArray(),
+            etag = "e1"
+        )
+        val result = SyncEngine(localStore, remote) { 5_000L }.run()
+
+        assertFalse(result.uploaded)
+        assertTrue(remote.uploadContents.isEmpty())
+        assertEquals(0, result.localChanged)
+    }
+
+    @Test
+    fun engine_emptyRemotePayload_neverDeletesLocalData() {
+        val localStore = MemoryLocalStore(listOf(rec("a", 100), rec("b", 200)))
+        val remote = FakeRemote(content = SyncCodec.encode(emptyList()).toByteArray(), etag = "e1")
+        val result = SyncEngine(localStore, remote) { 5_000L }.run()
+
+        assertTrue(result.uploaded)
+        assertEquals(setOf("a", "b"), remote.decoded().map { it.uid }.toSet())
+        assertEquals(setOf("a", "b"), localStore.rows.keys)
+        assertEquals(2, result.activeRecordCount)
+    }
+
+    @Test
+    fun engine_remoteMissingSomeLocalRecords_keepsAndReuploadsThem() {
+        val localStore = MemoryLocalStore(listOf(rec("a", 100), rec("b", 200)))
+        val remote = FakeRemote(content = SyncCodec.encode(listOf(rec("a", 100))).toByteArray(), etag = "e1")
+        val result = SyncEngine(localStore, remote) { 5_000L }.run()
+
+        assertTrue(result.uploaded)
+        assertEquals(setOf("a", "b"), remote.decoded().map { it.uid }.toSet())
+        assertEquals(setOf("a", "b"), localStore.rows.keys)
+    }
+
+    @Test
+    fun engine_retriesOnConflictAndMergesConcurrentRemoteChanges() {
+        val r0 = rec("r0", 100)
+        val r1 = rec("r1", 300)
+        val l1 = rec("l1", 400)
+        val localStore = MemoryLocalStore(listOf(l1))
+        val remote = FakeRemote(content = SyncCodec.encode(listOf(r0)).toByteArray(), etag = "e0")
+        val hookCalls = AtomicInteger(0)
+        remote.beforeUpload = {
+            if (hookCalls.getAndIncrement() == 0) {
+                // 模拟：本机拉取后、上传前，另一台设备抢先上传了 r1
+                remote.content = SyncCodec.encode(listOf(r0, r1)).toByteArray()
+                remote.etag = "e1"
+            }
+        }
+
+        val result = SyncEngine(localStore, remote) { 5_000L }.run()
+
+        assertTrue(result.uploaded)
+        assertEquals(2, result.uploadAttempts)
+        assertEquals(2, remote.fetchCount)
+        assertEquals(2, remote.uploadContents.size)
+        assertEquals(setOf("r0", "r1", "l1"), remote.decoded().map { it.uid }.toSet())
+        assertEquals(setOf("r0", "r1", "l1"), localStore.rows.keys)
+    }
+
+    @Test
+    fun engine_persistentConflict_failsRetryableAndKeepsLocalData() {
+        val localStore = MemoryLocalStore(listOf(rec("a", 100)))
+        val remote = FakeRemote(content = SyncCodec.encode(listOf(rec("b", 100))).toByteArray(), etag = "e0")
+        // 每次上传前云端都被别的设备改掉，永远冲突
+        remote.beforeUpload = { remote.etag = "e-${System.nanoTime()}" }
+
+        try {
+            SyncEngine(localStore, remote, maxConflictRetries = 2).run()
+            fail("应当抛出冲突异常")
+        } catch (e: SyncException) {
+            assertEquals(SyncErrorKind.CONFLICT, e.kind)
+            assertTrue(e.retryable)
+        }
+        assertEquals(3, remote.uploadContents.size)
+        // 本机两边的有效记录都保留
+        assertEquals(setOf("a", "b"), localStore.rows.keys)
+    }
+
+    @Test
+    fun engine_corruptRemote_abortsWithoutUploadingOrTouchingData() {
+        for (bad in listOf("not-json", """{"schemaVersion":99,"records":[]}""", "")) {
+            val localStore = MemoryLocalStore(listOf(rec("a", 100)))
+            val original = bad.toByteArray()
+            val remote = FakeRemote(content = original.copyOf(), etag = "e1")
+
+            try {
+                SyncEngine(localStore, remote).run()
+                fail("损坏的云端文件应中止同步：$bad")
+            } catch (e: SyncException) {
+                assertEquals(SyncErrorKind.FORMAT, e.kind)
+                assertFalse(e.retryable)
+            }
+            assertTrue(remote.uploadContents.isEmpty())
+            assertArrayEquals(original, remote.content)
+            assertEquals(setOf("a"), localStore.rows.keys)
+            assertEquals(rec("a", 100), localStore.rows.getValue("a"))
+        }
+    }
+
+    @Test
+    fun engine_networkFailureOnFetch_propagatesRetryableAndKeepsLocalData() {
+        val localStore = MemoryLocalStore(listOf(rec("a", 100)))
+        val remote = FakeRemote()
+        remote.fetchFailure = SyncException(SyncErrorKind.NETWORK, "网络不可用", true)
+
+        try {
+            SyncEngine(localStore, remote).run()
+            fail("断网应抛出网络异常")
+        } catch (e: SyncException) {
+            assertEquals(SyncErrorKind.NETWORK, e.kind)
+            assertTrue(e.retryable)
+        }
+        assertTrue(remote.uploadContents.isEmpty())
+        assertEquals(setOf("a"), localStore.rows.keys)
+    }
+
+    @Test
+    fun engine_uploadFailure_keepsPulledLocalChangesForNextRetry() {
+        val localStore = MemoryLocalStore(listOf(rec("a", 100)))
+        val remote = FakeRemote(content = SyncCodec.encode(listOf(rec("b", 200))).toByteArray(), etag = "e1")
+        remote.uploadFailure = SyncException(SyncErrorKind.NETWORK, "上传时断网", true)
+
+        try {
+            SyncEngine(localStore, remote).run()
+            fail("上传失败应抛出异常")
+        } catch (e: SyncException) {
+            assertEquals(SyncErrorKind.NETWORK, e.kind)
+            assertTrue(e.retryable)
+        }
+        // 已经拉取并合并的 b 保留在本机，a 也没有丢
+        assertEquals(setOf("a", "b"), localStore.rows.keys)
+        assertEquals(listOf("b"), remote.decoded().map { it.uid })
+    }
+
+    @Test
+    fun engine_remoteTombstone_hidesLocalRecordButDoesNotPhysicallyDeleteRow() {
+        val localStore = MemoryLocalStore(listOf(rec("a", 100)))
+        val remote = FakeRemote(content = SyncCodec.encode(listOf(rec("a", 300, deleted = true))).toByteArray(), etag = "e1")
+
+        val result = SyncEngine(localStore, remote) { 5_000L }.run()
+
+        assertTrue(result.uploaded == false)
+        assertEquals(0, result.activeRecordCount)
+        assertEquals(1, result.totalRecordCount)
+        assertEquals(1, localStore.rows.size)
+        assertTrue(localStore.rows.getValue("a").deleted)
+        assertTrue(remote.uploadContents.isEmpty())
+    }
+
+    @Test
+    fun engine_newerLocalEditResurrectsRecordAfterOlderTombstone() {
+        val localStore = MemoryLocalStore(listOf(rec("a", 500, deleted = false, amountMl = 90)))
+        val remote = FakeRemote(content = SyncCodec.encode(listOf(rec("a", 400, deleted = true))).toByteArray(), etag = "e1")
+
+        val result = SyncEngine(localStore, remote) { 5_000L }.run()
+
+        assertTrue(result.uploaded)
+        val remoteRecord = remote.decoded().single()
+        assertFalse(remoteRecord.deleted)
+        assertEquals(90, remoteRecord.amountMl)
+        assertEquals(500L, remoteRecord.updatedAt)
+        assertFalse(localStore.rows.getValue("a").deleted)
+    }
+
+    @Test
+    fun engine_sameContentNewerTimestamp_propagatesTimestampWithoutUpload() {
+        val localStore = MemoryLocalStore(listOf(rec("a", 100, amountMl = 120)))
+        val remote = FakeRemote(content = SyncCodec.encode(listOf(rec("a", 200, amountMl = 120))).toByteArray(), etag = "e1")
+
+        val result = SyncEngine(localStore, remote) { 5_000L }.run()
+
+        assertFalse(result.uploaded)
+        assertEquals(1, result.localChanged)
+        assertEquals(200L, localStore.rows.getValue("a").updatedAt)
+        assertTrue(remote.uploadContents.isEmpty())
+    }
+
+    @Test
+    fun engine_secondSyncAfterRemoteOlderData_isIdempotent() {
+        val localStore = MemoryLocalStore(listOf(rec("a", 500, amountMl = 180)))
+        val remote = FakeRemote(content = SyncCodec.encode(listOf(rec("a", 300, amountMl = 90), rec("b", 400))).toByteArray(), etag = "e1")
+        val engine = SyncEngine(localStore, remote) { 5_000L }
+
+        val first = engine.run()
+        val second = engine.run()
+
+        assertTrue(first.uploaded)
+        assertFalse(second.uploaded)
+        assertTrue(remote.uploadContents.size == 1)
+        assertEquals(180, remote.decoded().first { it.uid == "a" }.amountMl)
+        assertEquals(setOf("a", "b"), localStore.rows.keys)
+    }
+
+    @Test
+    fun twoDevicesSyncThroughSharedRemote_convergeWithoutLosingEitherSide() {
+        // 设备 1 先上传，设备 2 离线新增后同步，设备 1 再同步，两边最终一致
+        val remote = FakeRemote()
+        val clock = longArrayOf(1_000L)
+        val device1 = MemoryLocalStore(listOf(rec("a", 100, amountMl = 120)))
+        val device2 = MemoryLocalStore(listOf(rec("b", 200, amountMl = 90)))
+
+        SyncEngine(device1, remote) { clock[0] }.run()
+        val r2 = SyncEngine(device2, remote) { clock[0] }.run()
+        assertTrue(r2.uploaded)
+        val r1Again = SyncEngine(device1, remote) { clock[0] }.run()
+        assertFalse(r1Again.uploaded)
+
+        assertEquals(setOf("a", "b"), device1.rows.keys)
+        assertEquals(setOf("a", "b"), device2.rows.keys)
+        assertEquals(setOf("a", "b"), remote.decoded().map { it.uid }.toSet())
+    }
+
+    // ------------------------------------------------------------------ WebDAV 客户端
+
+    /** 极简本地 HTTP/1.1 测试服务器（避免依赖 JDK 内置 HttpServer 模块）。 */
+    private class TestHttpServer(private val handler: (TestRequest) -> TestResponse) : AutoCloseable {
+        private val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        val port: Int get() = server.localPort
+
+        private val thread = Thread {
+            while (!server.isClosed) {
+                val socket = try {
+                    server.accept()
+                } catch (_: Exception) {
+                    break
+                }
+                socket.use { s ->
+                    try {
+                        handle(s)
+                    } catch (_: Exception) {
+                        // 测试连接异常直接结束该连接。
+                    }
+                }
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+
+        private fun handle(socket: Socket) {
+            val input = BufferedInputStream(socket.getInputStream())
+            val requestLine = readLine(input) ?: return
+            val parts = requestLine.split(" ")
+            val method = parts[0]
+            val path = parts.getOrElse(1) { "/" }
+            val headers = LinkedHashMap<String, String>()
+            while (true) {
+                val line = readLine(input) ?: return
+                if (line.isEmpty()) break
+                val idx = line.indexOf(':')
+                if (idx > 0) headers[line.substring(0, idx).trim().lowercase()] = line.substring(idx + 1).trim()
+            }
+            val length = headers["content-length"]?.toIntOrNull() ?: 0
+            val body = ByteArray(length)
+            var read = 0
+            while (read < length) {
+                val n = input.read(body, read, length - read)
+                if (n < 0) break
+                read += n
+            }
+            val response = handler(TestRequest(method, path, headers, body.copyOf(read)))
+            val send = response.body ?: ByteArray(0)
+            val reason = when (response.code) {
+                200 -> "OK"
+                201 -> "Created"
+                204 -> "No Content"
+                400 -> "Bad Request"
+                401 -> "Unauthorized"
+                403 -> "Forbidden"
+                404 -> "Not Found"
+                409 -> "Conflict"
+                412 -> "Precondition Failed"
+                423 -> "Locked"
+                429 -> "Too Many Requests"
+                500 -> "Internal Server Error"
+                503 -> "Service Unavailable"
+                507 -> "Insufficient Storage"
+                else -> "Status"
+            }
+            val head = StringBuilder("HTTP/1.1 ${response.code} $reason\r\n")
+            response.headers.forEach { (k, v) -> head.append("$k: $v\r\n") }
+            head.append("Content-Length: ${send.size}\r\n")
+            head.append("Connection: close\r\n\r\n")
+            val out = socket.getOutputStream()
+            out.write(head.toString().toByteArray(Charsets.ISO_8859_1))
+            if (send.isNotEmpty()) out.write(send)
+            out.flush()
+        }
+
+        private fun readLine(input: BufferedInputStream): String? {
+            val buf = ByteArrayOutputStream()
+            while (true) {
+                val c = input.read()
+                if (c < 0) return if (buf.size() == 0) null else buf.toString("ISO-8859-1")
+                if (c == '\n'.code) {
+                    val s = buf.toString("ISO-8859-1")
+                    return if (s.endsWith("\r")) s.dropLast(1) else s
+                }
+                buf.write(c)
+            }
+        }
+
+        override fun close() {
+            try {
+                server.close()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private data class TestRequest(
+        val method: String,
+        val path: String,
+        val headers: Map<String, String>,
+        val body: ByteArray
+    )
+
+    private data class TestResponse(
+        val code: Int,
+        val body: ByteArray? = null,
+        val headers: Map<String, String> = emptyMap()
+    )
+
+    private fun withServer(handler: (TestRequest) -> TestResponse, block: (baseUrl: String) -> Unit) {
+        TestHttpServer(handler).use { server ->
+            block("http://127.0.0.1:${server.port}/dav/")
+        }
+    }
+
+    private fun String.bytes(): ByteArray = toByteArray(Charsets.UTF_8)
+
+    @Test
+    fun webDavClient_getReturnsContentAndEtag() {
+        var seenAuth: String? = null
+        var seenMethod: String? = null
+        var seenPath: String? = null
+        withServer({ req ->
+            seenAuth = req.headers["authorization"]
+            seenMethod = req.method
+            seenPath = req.path
+            TestResponse(200, "{\"ok\":true}".bytes(), mapOf("ETag" to "\"v1\""))
+        }) { baseUrl ->
+            val client = WebDavClient(baseUrl, "me@example.com", "app-password")
+            val file = client.fetch()
+            assertNotNull(file)
+            assertEquals("{\"ok\":true}", String(file!!.content, Charsets.UTF_8))
+            assertEquals("\"v1\"", file.etag)
+            val expectedAuth = "Basic " + Base64.getEncoder()
+                .encodeToString("me@example.com:app-password".toByteArray(Charsets.UTF_8))
+            assertEquals(expectedAuth, seenAuth)
+            assertEquals("GET", seenMethod)
+            assertEquals("/dav/babycare-sync.json", seenPath)
+            assertTrue(client.fileUrl.endsWith("/dav/babycare-sync.json"))
+        }
+    }
+
+    @Test
+    fun webDavClient_get404MeansRemoteMissing() {
+        withServer({ TestResponse(404) }) { baseUrl ->
+            val client = WebDavClient(baseUrl, "u", "p")
+            assertNull(client.fetch())
+        }
+    }
+
+    @Test
+    fun webDavClient_putSendsConditionalHeadersAndReturnsNewEtag() {
+        val seen = HashMap<String, String>()
+        var body = ByteArray(0)
+        var lastRequestMapping = ""
+        withServer({ req ->
+            seen["ifMatch"] = req.headers["if-match"] ?: ""
+            seen["ifNoneMatch"] = req.headers["if-none-match"] ?: ""
+            seen["contentType"] = req.headers["content-type"] ?: ""
+            seen["method"] = req.method
+            body = req.body
+            lastRequestMapping = "${req.method}:${req.headers["if-match"] ?: "-"}:${req.headers["if-none-match"] ?: "-"}"
+            TestResponse(201, null, mapOf("ETag" to "\"v2\""))
+        }) { baseUrl ->
+            val client = WebDavClient(baseUrl, "u", "p")
+
+            val newEtag = client.upload("hello".bytes(), etag = "\"v1\"", ifMissing = false)
+            assertEquals("\"v2\"", newEtag)
+            assertEquals("PUT", seen["method"])
+            assertEquals("\"v1\"", seen["ifMatch"])
+            assertEquals("", seen["ifNoneMatch"])
+            assertTrue(seen["contentType"]!!.startsWith("application/json"))
+            assertArrayEquals("hello".bytes(), body)
+
+            client.upload("created".bytes(), etag = null, ifMissing = true)
+            assertEquals("PUT:-:*", lastRequestMapping)
+        }
+    }
+
+    @Test
+    fun webDavClient_putWithoutEtagAndNotMissing_isUnconditional() {
+        var seen = ""
+        withServer({ req ->
+            seen = "${req.method}:${req.headers["if-match"] ?: "-"}:${req.headers["if-none-match"] ?: "-"}"
+            TestResponse(204)
+        }) { baseUrl ->
+            val client = WebDavClient(baseUrl, "u", "p")
+            assertNull(client.upload("x".bytes(), etag = null, ifMissing = false))
+            assertEquals("PUT:-:-", seen)
+        }
+    }
+
+    @Test
+    fun webDavClient_weakEtagIsNotUsedForIfMatch() {
+        var seen = ""
+        withServer({ req ->
+            seen = "${req.headers["if-match"] ?: "-"}:${req.headers["if-none-match"] ?: "-"}"
+            req.body
+            TestResponse(200, null, mapOf("ETag" to "W/\"v2\""))
+        }) { baseUrl ->
+            val client = WebDavClient(baseUrl, "u", "p")
+            val etag = client.upload("x".bytes(), etag = "W/\"v1\"", ifMissing = false)
+            assertEquals("W/\"v2\"", etag)
+            assertEquals("-:-", seen)
+        }
+    }
+
+    @Test
+    fun webDavClient_fallsBackToUnconditionalPutWhenConditionalHeaderRejected() {
+        val requests = ArrayList<String>()
+        withServer({ req ->
+            val ifMatch = req.headers["if-match"]
+            requests.add("${req.method}:${ifMatch ?: "-"}:${String(req.body, Charsets.UTF_8)}")
+            if (ifMatch != null) {
+                TestResponse(400, "bad conditional header".bytes())
+            } else {
+                TestResponse(201, null, mapOf("ETag" to "\"fallback\""))
+            }
+        }) { baseUrl ->
+            val client = WebDavClient(baseUrl, "u", "p")
+            val etag = client.upload("payload".bytes(), etag = "\"v1\"", ifMissing = false)
+            assertEquals("\"fallback\"", etag)
+            assertEquals(listOf("PUT:\"v1\":payload", "PUT:-:payload"), requests)
+        }
+    }
+
+    @Test
+    fun webDavClient_mapsHttpErrorsToUserFacingKinds() {
+        val cases = listOf(
+            401 to SyncErrorKind.AUTH,
+            403 to SyncErrorKind.AUTH,
+            409 to SyncErrorKind.CONFLICT,
+            412 to SyncErrorKind.CONFLICT,
+            423 to SyncErrorKind.CONFLICT,
+            429 to SyncErrorKind.RATE_LIMIT,
+            500 to SyncErrorKind.SERVER,
+            503 to SyncErrorKind.SERVER,
+            507 to SyncErrorKind.STORAGE
+        )
+        for ((code, kind) in cases) {
+            withServer({ TestResponse(code, "err".bytes()) }) { baseUrl ->
+                val client = WebDavClient(baseUrl, "u", "p")
+                try {
+                    client.fetch()
+                    fail("HTTP $code 应抛出异常")
+                } catch (e: SyncException) {
+                    assertEquals("HTTP $code", kind, e.kind)
+                    assertTrue(e.userMessage.contains("HTTP $code"))
+                    assertEquals(
+                        "HTTP $code 的 retryable 不正确",
+                        code == 409 || code == 412 || code == 423 || code == 429 || (code in 500..599 && code != 507),
+                        e.retryable
+                    )
+                }
+                // 写请求同样映射
+                try {
+                    client.upload("data".bytes(), etag = null, ifMissing = false)
+                    fail("PUT HTTP $code 应抛出异常")
+                } catch (e: SyncException) {
+                    assertEquals(kind, e.kind)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun webDavClient_connectionFailure_isRetryableNetworkError() {
+        // 找一个当前没有监听的本地端口
+        val port = ServerSocket(0).use { it.localPort }
+        val client = WebDavClient(
+            baseUrl = "http://127.0.0.1:$port/dav/",
+            username = "u",
+            password = "p",
+            connectTimeoutMs = 2_000,
+            readTimeoutMs = 2_000
+        )
+        try {
+            client.fetch()
+            fail("连接失败应抛出网络异常")
+        } catch (e: SyncException) {
+            assertEquals(SyncErrorKind.NETWORK, e.kind)
+            assertTrue(e.retryable)
+            assertTrue(e.userMessage.contains("本机"))
+        }
+    }
+}

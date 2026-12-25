@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
@@ -34,12 +35,15 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.babycare.app.data.AppSettings
 import com.babycare.app.data.CAREGIVERS
@@ -62,10 +66,24 @@ fun SettingsScreen(
     onRequestNotificationPermission: () -> Unit,
     onSendTestNotification: () -> Unit,
     onClearAll: () -> Unit,
+    syncState: SyncUiState,
+    onSaveSyncConfig: (username: String, password: String?, enabled: Boolean) -> Unit,
+    onSyncNow: (username: String, password: String?) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     var showClearDialog by remember { mutableStateOf(false) }
+    var syncUsername by rememberSaveable(settings.syncUsername) { mutableStateOf(settings.syncUsername) }
+    var syncPassword by remember { mutableStateOf("") }
+
+    @Composable
+    fun syncSwitchColors() = SwitchDefaults.colors(
+        checkedThumbColor = Color.White,
+        checkedTrackColor = AppColors.Rose,
+        uncheckedThumbColor = Color.White,
+        uncheckedTrackColor = Color(0xFFE5DAD4),
+        uncheckedBorderColor = Color.Transparent
+    )
 
     fun openBirthDatePicker() {
         val current = Fmt.parseDate(settings.birthDate) ?: LocalDate.now()
@@ -324,6 +342,186 @@ fun SettingsScreen(
             )
         }
 
+        // 坚果云 WebDAV 多端同步
+        SectionCard {
+            CardTitle("坚果云多端同步")
+            Text(
+                text = "通过坚果云 WebDAV 在同一账户的多台手机之间自动合并记录：每条记录按最新修改时间合并，较新的修改覆盖较旧的修改；合并不会删除本机已有记录。断网时照常记录，联网后自动补传。",
+                style = MaterialTheme.typography.bodySmall,
+                color = AppColors.TextSecondary
+            )
+            Spacer(Modifier.height(10.dp))
+            OutlinedTextField(
+                value = syncUsername,
+                onValueChange = { syncUsername = it },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+                label = { Text("坚果云账号（邮箱）") },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                shape = RoundedCornerShape(16.dp),
+                colors = settingsFieldColors()
+            )
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(
+                value = syncPassword,
+                onValueChange = { syncPassword = it },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+                label = { Text("应用密码") },
+                placeholder = {
+                    Text(
+                        if (settings.syncHasPassword) "已安全保存，留空表示不修改"
+                        else "坚果云「安全选项」中添加应用密码"
+                    )
+                },
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                shape = RoundedCornerShape(16.dp),
+                colors = settingsFieldColors()
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = "应用密码在坚果云网页端「账户信息 → 安全选项 → 添加应用密码」中生成，不是登录密码；密码使用系统 Keystore 加密后保存在本机，不会上传到其他服务器。",
+                style = MaterialTheme.typography.bodySmall,
+                color = AppColors.TextHint
+            )
+            Spacer(Modifier.height(10.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (settings.syncEnabled) "已开启多端同步" else "多端同步未开启",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        color = AppColors.TextPrimary
+                    )
+                    Text(
+                        text = if (settings.syncEnabled) "前台每 30 秒检查云端，记录变更后自动上传"
+                        else "记录仅保存在本机",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AppColors.TextSecondary
+                    )
+                }
+                Switch(
+                    checked = settings.syncEnabled,
+                    onCheckedChange = { checked ->
+                        onSaveSyncConfig(syncUsername, syncPassword.takeIf { it.isNotBlank() }, checked)
+                        if (checked) syncPassword = ""
+                    },
+                    colors = syncSwitchColors()
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Surface(
+                    onClick = {
+                        onSyncNow(syncUsername, syncPassword.takeIf { it.isNotBlank() })
+                        syncPassword = ""
+                    },
+                    enabled = !syncState.syncing,
+                    shape = RoundedCornerShape(16.dp),
+                    color = AppColors.RoseSoft,
+                    shadowElevation = 0.dp
+                ) {
+                    Text(
+                        text = if (syncState.syncing) "正在同步…" else "☁️ 立即同步",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = AppColors.RoseDark,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 11.dp)
+                    )
+                }
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    text = "点击后会先保存上面的账号和应用密码，再立即同步",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AppColors.TextHint,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+            val statusError = when {
+                syncState.configError.isNotBlank() -> syncState.configError
+                settings.syncEnabled && syncState.lastError.isNotBlank() -> syncState.lastError
+                else -> ""
+            }
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = when {
+                    syncState.syncing -> AppColors.RoseSoft
+                    statusError.isNotBlank() -> Color(0xFFFFF1F0)
+                    settings.syncEnabled && syncState.lastSuccessAt > 0L -> Color(0xFFEFF8F1)
+                    else -> Color(0xFFFAF4F0)
+                },
+                border = BorderStroke(1.dp, AppColors.CardBorder),
+                shadowElevation = 0.dp,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                    when {
+                        syncState.syncing -> Text(
+                            text = "☁️ 正在与坚果云同步…",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = AppColors.RoseDark
+                        )
+
+                        statusError.isNotBlank() -> {
+                            Text(
+                                text = if (syncState.configError.isNotBlank()) "⚠️ 同步配置未完成" else "⚠️ 同步失败",
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
+                                color = Color(0xFFB3261E)
+                            )
+                            Spacer(Modifier.height(3.dp))
+                            Text(
+                                text = statusError,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFFB3261E)
+                            )
+                            if (syncState.configError.isBlank()) {
+                                Spacer(Modifier.height(4.dp))
+                                val at = syncState.lastErrorAt
+                                Text(
+                                    text = buildString {
+                                        if (at > 0L) append("最近尝试：${Fmt.dateTime(at)}。")
+                                        append("本机记录不会丢失；离线或网络异常时保持同步开启，恢复后会自动重试，也可以点「立即同步」。")
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color(0xFF8C5A54)
+                                )
+                            }
+                        }
+
+                        !settings.syncEnabled -> Text(
+                            text = "同步未开启：记录只保存在本机。填写坚果云账号和应用密码后打开开关即可开始多端同步。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AppColors.TextSecondary
+                        )
+
+                        syncState.lastSuccessAt > 0L -> {
+                            Text(
+                                text = "✅ 上次同步成功：${Fmt.dateTime(syncState.lastSuccessAt)}",
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
+                                color = Color(0xFF2E6B45)
+                            )
+                            Spacer(Modifier.height(3.dp))
+                            Text(
+                                text = if (syncState.lastLocalChanged > 0) {
+                                    "已合并其他设备的 ${syncState.lastLocalChanged} 条更新，本机原有记录没有被删除。"
+                                } else {
+                                    "本机与云端都已是最新，本机记录没有被删除。"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = AppColors.TextSecondary
+                            )
+                        }
+
+                        else -> Text(
+                            text = "已开启同步，等待首次同步…",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AppColors.TextSecondary
+                        )
+                    }
+                }
+            }
+        }
+
         // 数据管理
         SectionCard {
             CardTitle("数据管理")
@@ -335,7 +533,8 @@ fun SettingsScreen(
                         color = AppColors.TextPrimary
                     )
                     Text(
-                        text = "共 $recordsCount 条记录，仅保存在本机",
+                        text = if (settings.syncEnabled) "共 $recordsCount 条记录 · 已开启坚果云同步"
+                        else "共 $recordsCount 条记录，仅保存在本机",
                         style = MaterialTheme.typography.bodySmall,
                         color = AppColors.TextSecondary
                     )
@@ -360,13 +559,13 @@ fun SettingsScreen(
             )
             Spacer(Modifier.height(6.dp))
             Text(
-                text = "一个简单、离线的宝宝喂养与睡眠记录工具：喂奶提醒、亲喂 / 母乳瓶喂 / 配方奶 / 辅食（含辅食类型）、睡眠、尿布、洗澡、测量与随记，以及近 7 / 14 天趋势。",
+                text = "一个简单、本地优先的宝宝喂养与睡眠记录工具：喂奶提醒、亲喂 / 母乳瓶喂 / 配方奶 / 辅食（含辅食类型）、睡眠、尿布、洗澡、测量与随记，近 7 / 14 天趋势，以及可选的坚果云 WebDAV 多端同步（按最新修改时间合并记录）。",
                 style = MaterialTheme.typography.bodyMedium,
                 color = AppColors.TextSecondary
             )
             Spacer(Modifier.height(6.dp))
             Text(
-                text = "不需要联网，不收集任何个人信息。卸载应用或清空记录后数据无法恢复。",
+                text = "记录优先保存在本机，无需注册账号；开启坚果云同步后，同步文件只在你自己的坚果云账户中读写，应用不收集任何个人信息。卸载应用或清空记录后数据无法恢复。",
                 style = MaterialTheme.typography.bodySmall,
                 color = AppColors.TextSecondary
             )
@@ -383,7 +582,10 @@ fun SettingsScreen(
             title = { Text("清空所有记录？", color = AppColors.TextPrimary) },
             text = {
                 Text(
-                    text = "将删除全部 $recordsCount 条喂养、睡眠等记录，清空后无法恢复。",
+                    text = "将删除全部 $recordsCount 条喂养、睡眠等记录，清空后无法恢复。" +
+                        if (settings.syncEnabled) {
+                            "\n\n已开启坚果云同步：清空操作会同步到同一坚果云账户的其他设备。"
+                        } else "",
                     color = AppColors.TextSecondary
                 )
             },
