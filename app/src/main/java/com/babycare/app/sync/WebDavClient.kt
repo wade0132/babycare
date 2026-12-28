@@ -55,7 +55,9 @@ class WebDavClient(
         val conn = open("GET")
         try {
             val code = conn.responseCode
-            if (code == HTTP_NOT_FOUND) {
+            if (code == HTTP_NOT_FOUND || code == HTTP_CONFLICT) {
+                // 坚果云在同步目录 babycare 还不存在时，GET 文件会返回 409（AncestorsNotFound）而非 404；
+                // 两种都表示「云端还没有同步文件」，后续上传会先 MKCOL 建目录。
                 drainError(conn)
                 return null
             }
@@ -95,40 +97,57 @@ class WebDavClient(
         return try {
             putOnce(content, etag, conditional)
         } catch (e: FolderMissing) {
-            // 目录可能在本次会话期间被删除，重新 MKCOL 后再试一次。
+            // 目录可能在本次会话期间被删除；坚果云在父目录不存在时 PUT 返回 409（标准 WebDAV 语义），
+            // 重新 MKCOL 建目录后再试一次。
             folderEnsured = false
             ensureFolder()
             try {
                 putOnce(content, etag, conditional)
             } catch (e2: FolderMissing) {
-                throw mapHttpError(404, "")
+                throw mapHttpError(e2.code, e2.detail)
             }
         }
     }
 
     /**
-     * 确保同步目录存在。坚果云在根目录直接 PUT 会返回 404，需要先 MKCOL 子目录；
-     * 已存在时 MKCOL 返回 405（Method Not Allowed），同样视为目录已就绪。
-     * 其他非认证错误（例如个别服务商不支持 MKCOL）不直接失败，继续尝试 PUT 以暴露真实错误。
+     * 确保同步目录存在。坚果云在根目录直接 PUT 会返回 404，在子目录不存在时 PUT 返回 409，
+     * 需要先 MKCOL 子目录；已存在时 MKCOL 返回 405（Method Not Allowed），同样视为目录已就绪。
+     * 个别实现（含坚果云部分版本）对已存在目录重复 MKCOL 可能返回 409 或 3xx，此时用
+     * PROPFIND Depth:0 确认目录是否真的存在。其他非认证错误不直接失败，继续尝试 PUT 以暴露真实错误。
      */
     private fun ensureFolder() {
         if (folderEnsured) return
-        val code = mkcol(folderUrl)
+        val code = rawRequest("MKCOL", folderUrl)
         when {
             code in 200..299 || code == 405 -> folderEnsured = true
-            code == 401 -> throw mapHttpError(code, "")
+            code == 401 || code == 403 -> throw mapHttpError(code, "")
+            code == 409 || code == 301 || code == 302 || code == 307 || code == 308 -> {
+                if (propfindFolderExists()) folderEnsured = true
+            }
             else -> folderEnsured = false
         }
     }
 
+    /** 用 PROPFIND（Depth: 0）确认同步目录是否已存在（207 Multi-Status / 2xx 视为存在）。 */
+    private fun propfindFolderExists(): Boolean = try {
+        val code = rawRequest("PROPFIND", folderUrl, listOf("Depth" to "0"))
+        code == 207 || code in 200..299
+    } catch (_: SyncException) {
+        false
+    }
+
     /**
-     * 发送 MKCOL 请求并返回 HTTP 状态码。
+     * 用原生 Socket / SSLSocket 发送一个最简单的 HTTP/1.1 请求并返回状态码。
      *
-     * 这里不用 HttpURLConnection：桌面 JDK 的 setRequestMethod 只允许标准方法，会对 MKCOL 抛
-     * ProtocolException（Android 真机虽然支持，但单元测试无法运行）。直接用 Socket / SSLSocket
-     * 发送一个最简单的 HTTP/1.1 请求，既能在 Android 上工作，也能在 JVM 单元测试中覆盖。
+     * 用于 HttpURLConnection 不方便支持的方法（MKCOL / PROPFIND）：桌面 JDK 的 setRequestMethod
+     * 只允许标准方法，会对 MKCOL 抛 ProtocolException（Android 真机虽然支持，但单元测试无法运行）。
+     * 直接用 Socket 既能在 Android 上工作，也能在 JVM 单元测试中覆盖。
      */
-    private fun mkcol(url: String): Int {
+    private fun rawRequest(
+        method: String,
+        url: String,
+        extraHeaders: List<Pair<String, String>> = emptyList()
+    ): Int {
         val uri = URI(url)
         val https = uri.scheme.equals("https", ignoreCase = true)
         val host = uri.host ?: throw SyncException(SyncErrorKind.CONFIG, "同步地址格式不正确：$url", false)
@@ -161,11 +180,14 @@ class WebDavClient(
             try {
                 val hostHeader = if ((https && port == 443) || (!https && port == 80)) host else "$host:$port"
                 val request = buildString {
-                    append("MKCOL ").append(path).append(" HTTP/1.1\r\n")
+                    append(method).append(" ").append(path).append(" HTTP/1.1\r\n")
                     append("Host: ").append(hostHeader).append("\r\n")
                     append("Authorization: ").append(authHeader).append("\r\n")
                     append("User-Agent: ").append(USER_AGENT).append("\r\n")
                     append("Accept: */*\r\n")
+                    for ((name, value) in extraHeaders) {
+                        append(name).append(": ").append(value).append("\r\n")
+                    }
                     append("Content-Length: 0\r\n")
                     append("Connection: close\r\n\r\n")
                 }
@@ -175,9 +197,9 @@ class WebDavClient(
                 }
                 val input = BufferedInputStream(s.getInputStream())
                 val statusLine = readAsciiLine(input)
-                    ?: throw IOException("服务器没有返回 MKCOL 状态行")
+                    ?: throw IOException("服务器没有返回 $method 状态行")
                 val code = statusLine.trim().split(Regex("\\s+")).getOrNull(1)?.toIntOrNull()
-                    ?: throw IOException("无法解析 MKCOL 响应：$statusLine")
+                    ?: throw IOException("无法解析 $method 响应：$statusLine")
                 code
             } catch (e: IOException) {
                 throw networkError(e)
@@ -221,8 +243,8 @@ class WebDavClient(
             if (conditional && (code == 400 || code == 501)) {
                 throw ConditionalNotSupported(code)
             }
-            if (code == HTTP_NOT_FOUND) {
-                throw FolderMissing(detail)
+            if (code == HTTP_NOT_FOUND || code == HTTP_CONFLICT) {
+                throw FolderMissing(code, detail)
             }
             throw mapHttpError(code, detail)
         } catch (e: ConditionalNotSupported) {
@@ -312,9 +334,15 @@ class WebDavClient(
 
             408 -> SyncException(SyncErrorKind.NETWORK, "请求坚果云超时（HTTP 408），稍后会自动重试", true)
 
-            409, 423 -> SyncException(
+            409 -> SyncException(
+                SyncErrorKind.SERVER,
+                "云端同步目录不存在或无法创建（HTTP 409），自动创建目录后仍失败；请确认坚果云 WebDAV 可用后稍后重试，本机记录不会丢失",
+                true
+            )
+
+            423 -> SyncException(
                 SyncErrorKind.CONFLICT,
-                "云端同步文件正在被其他设备修改（HTTP $code），稍后会自动重新合并",
+                "云端同步文件暂时被其他程序锁定（HTTP 423），稍后会自动重试",
                 true
             )
 
@@ -377,8 +405,8 @@ class WebDavClient(
     /** 服务器不支持条件请求时使用的内部控制信号。 */
     private class ConditionalNotSupported(val code: Int) : Exception()
 
-    /** PUT 返回 404（目标目录不存在）时使用的内部控制信号。 */
-    private class FolderMissing(val detail: String) : Exception()
+    /** PUT 返回 404/409（目标目录不存在）时使用的内部控制信号。 */
+    private class FolderMissing(val code: Int, val detail: String) : Exception()
 
     companion object {
         const val DEFAULT_BASE_URL = "https://dav.jianguoyun.com/dav/"
@@ -386,5 +414,6 @@ class WebDavClient(
         const val REMOTE_FILE_NAME = "babycare-sync.json"
         private const val USER_AGENT = "BabyCare-Android-WebDAV/1.0"
         private const val HTTP_NOT_FOUND = 404
+        private const val HTTP_CONFLICT = 409
     }
 }

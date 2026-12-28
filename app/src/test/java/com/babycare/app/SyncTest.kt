@@ -942,6 +942,205 @@ class SyncTest {
     }
 
     @Test
+    fun webDavClient_get409ForMissingParent_alsoMeansRemoteMissing() {
+        // 坚果云：同步目录 babycare 还不存在时 GET 文件返回 409（AncestorsNotFound），不是错误也不是多设备冲突
+        val xml = "<?xml version=\"1.0\"?><d:error xmlns:d=\"DAV:\" xmlns:s=\"http://sabredav.org/ns\">" +
+            "<s:exception>Sabre\\DAV\\Exception\\Conflict</s:exception>" +
+            "<s:message>babysync.json is not available, parent folder does not exist</s:message></d:error>"
+        withServer({ req ->
+            assertEquals("GET", req.method)
+            TestResponse(409, xml.bytes())
+        }) { baseUrl ->
+            val client = WebDavClient(baseUrl, "u", "p")
+            assertNull(client.fetch())
+        }
+    }
+
+    @Test
+    fun webDavClient_mkcol201CreatesFolderThenPutSucceeds() {
+        var folderExists = false
+        var mkcolCount = 0
+        var putCount = 0
+        withServer({ req ->
+            when (req.method) {
+                "MKCOL" -> {
+                    mkcolCount++
+                    if (folderExists) {
+                        TestResponse(405)
+                    } else {
+                        folderExists = true
+                        TestResponse(201)
+                    }
+                }
+                "PUT" -> {
+                    putCount++
+                    if (!folderExists) {
+                        // 父目录不存在时 WebDAV 规范要求 PUT 返回 409（坚果云真机行为）
+                        TestResponse(409, "<d:error><s:message>AncestorsNotFound</s:message></d:error>".bytes())
+                    } else {
+                        TestResponse(201, null, mapOf("ETag" to "\"v9\""))
+                    }
+                }
+                else -> TestResponse(500)
+            }
+        }) { baseUrl ->
+            val client = WebDavClient(baseUrl, "u", "p")
+            // 首次上传前 MKCOL 建成目录后一次 PUT 成功
+            assertEquals("\"v9\"", client.upload("a".bytes(), etag = null, ifMissing = true))
+            assertEquals(1, mkcolCount)
+            assertEquals(1, putCount)
+        }
+    }
+
+    @Test
+    fun webDavClient_put409AfterCachedFolder_recreatesFolderAndRetriesOnce() {
+        // 第一次 MKCOL 报告就绪（缓存），但实际 PUT 时目录不存在（被别的程序删了）→ 409 → 重新 MKCOL → 重试成功
+        var mkcolCount = 0
+        var putCount = 0
+        var folderActuallyExists = false
+        withServer({ req ->
+            when (req.method) {
+                "MKCOL" -> {
+                    mkcolCount++
+                    if (mkcolCount == 1) {
+                        // 让首次缓存“就绪”，但服务器上其实没有建出来
+                        TestResponse(201)
+                    } else {
+                        folderActuallyExists = true
+                        TestResponse(201)
+                    }
+                }
+                "PUT" -> {
+                    putCount++
+                    if (!folderActuallyExists) {
+                        TestResponse(409, "<d:error><s:message>AncestorsNotFound</s:message></d:error>".bytes())
+                    } else {
+                        TestResponse(201, null, mapOf("ETag" to "\"v10\""))
+                    }
+                }
+                else -> TestResponse(500)
+            }
+        }) { baseUrl ->
+            val client = WebDavClient(baseUrl, "u", "p")
+            assertEquals("\"v10\"", client.upload("a".bytes(), etag = null, ifMissing = true))
+            assertEquals(2, mkcolCount)
+            assertEquals(2, putCount)
+        }
+    }
+
+    @Test
+    fun webDavClient_mkcol409ForExistingFolder_confirmsWithPropfind() {
+        // 部分坚果云版本对已存在目录重复 MKCOL 返回 409；通过 PROPFIND 确认后视为就绪，不误报冲突
+        val methods = ArrayList<String>()
+        withServer({ req ->
+            methods.add(req.method)
+            when (req.method) {
+                "MKCOL" -> TestResponse(409, "<d:error><s:message>Conflict</s:message></d:error>".bytes())
+                "PROPFIND" -> TestResponse(207, "<d:multistatus xmlns:d=\"DAV:\"/>".bytes())
+                "PUT" -> TestResponse(201, null, mapOf("ETag" to "\"v11\""))
+                else -> TestResponse(500)
+            }
+        }) { baseUrl ->
+            val client = WebDavClient(baseUrl, "u", "p")
+            assertEquals("\"v11\"", client.upload("a".bytes(), etag = null, ifMissing = true))
+            assertEquals(listOf("MKCOL", "PROPFIND", "PUT"), methods)
+        }
+    }
+
+    @Test
+    fun webDavClient_persistent409_isFriendlyDirectoryErrorNotMultiDeviceConflict() {
+        var mkcolCount = 0
+        var putCount = 0
+        withServer({ req ->
+            when (req.method) {
+                "MKCOL" -> {
+                    mkcolCount++
+                    TestResponse(409, "<d:error><s:message>Conflict</s:message></d:error>".bytes())
+                }
+                "PROPFIND" -> TestResponse(404)
+                "PUT" -> {
+                    putCount++
+                    TestResponse(409, "<d:error><s:message>AncestorsNotFound</s:message></d:error>".bytes())
+                }
+                else -> TestResponse(500)
+            }
+        }) { baseUrl ->
+            val client = WebDavClient(baseUrl, "u", "p")
+            try {
+                client.upload("a".bytes(), etag = null, ifMissing = true)
+                fail("目录持续不存在、PUT 持续 409 时应失败")
+            } catch (e: SyncException) {
+                assertEquals(SyncErrorKind.SERVER, e.kind)
+                assertTrue(e.retryable)
+                assertTrue(e.userMessage.contains("HTTP 409"))
+                assertTrue(e.userMessage.contains("目录"))
+                assertFalse(e.userMessage.contains("其他设备"))
+                assertFalse(e.userMessage.contains("<d:error"))
+            }
+            assertEquals(2, mkcolCount)
+            assertEquals(2, putCount)
+        }
+    }
+
+    @Test
+    fun engine_firstSyncToEmptyNutstoreLikeServer_get409ThenMkcolThenUpload() {
+        // 复现真机报告：单设备、坚果云空账号、云端没有 babycare 目录。
+        // 第一次 GET 文件返回 409（父目录不存在），应视为云端为空 → MKCOL 建目录 → PUT 成功；第二次同步不再上传。
+        var folderExists = false
+        var stored: ByteArray? = null
+        var etag = "\"e1\""
+        val log = ArrayList<String>()
+        withServer({ req ->
+            log.add("${req.method} ${req.path}")
+            when (req.method) {
+                "GET" -> when {
+                    !folderExists -> TestResponse(
+                        409,
+                        "<d:error><s:message>parent folder does not exist</s:message></d:error>".bytes()
+                    )
+                    stored == null -> TestResponse(404)
+                    else -> TestResponse(200, stored, mapOf("ETag" to etag))
+                }
+                "MKCOL" -> if (folderExists) {
+                    TestResponse(409, "<d:error><s:message>Conflict</s:message></d:error>".bytes())
+                } else {
+                    folderExists = true
+                    TestResponse(201)
+                }
+                "PROPFIND" -> if (folderExists) TestResponse(207, "<d:multistatus/>".bytes()) else TestResponse(409)
+                "PUT" -> if (!folderExists) {
+                    TestResponse(409, "<d:error><s:message>AncestorsNotFound</s:message></d:error>".bytes())
+                } else {
+                    stored = req.body
+                    etag = "\"e2\""
+                    TestResponse(201, null, mapOf("ETag" to etag))
+                }
+                else -> TestResponse(500)
+            }
+        }) { baseUrl ->
+            val localStore = MemoryLocalStore(
+                initial = listOf(rec("r1", 100)),
+                initialVaccines = listOf(vrec("v1", 100))
+            )
+            val client = WebDavClient(baseUrl, "676785603@qq.com", "app-password")
+            val engine = SyncEngine(localStore, client) { 5_000L }
+
+            val first = engine.run()
+            assertTrue("首次同步应当建目录并上传成功", first.uploaded)
+            assertTrue(folderExists)
+            assertNotNull(stored)
+            val uploaded = SyncCodec.decodeSnapshot(String(stored!!, Charsets.UTF_8))
+            assertEquals(listOf("r1"), uploaded.records.map { it.uid })
+            assertEquals(listOf("v1"), uploaded.vaccines.map { it.uid })
+
+            val second = engine.run()
+            assertFalse("第二次同步内容一致，不应重复上传", second.uploaded)
+            assertEquals(1, log.count { it == "PUT /dav/babycare/babycare-sync.json" })
+            assertEquals(1, log.count { it == "MKCOL /dav/babycare/" })
+        }
+    }
+
+    @Test
     fun webDavClient_uploadCreatesFolderWithMkcol_andTreats405AsAlreadyExists() {
         val mkcolPaths = ArrayList<String>()
         val putPaths = ArrayList<String>()
@@ -1183,7 +1382,7 @@ class SyncTest {
         val cases = listOf(
             401 to SyncErrorKind.AUTH,
             403 to SyncErrorKind.AUTH,
-            409 to SyncErrorKind.CONFLICT,
+            // 409 单独覆盖：GET 返回 409 表示父目录不存在（视为云端为空），PUT 持续 409 见 persistent409 测试
             412 to SyncErrorKind.CONFLICT,
             423 to SyncErrorKind.CONFLICT,
             429 to SyncErrorKind.RATE_LIMIT,

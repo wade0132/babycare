@@ -6,7 +6,7 @@
 
 - **坚果云 WebDAV 多端同步（可选）**
   - 设置页填写坚果云账号（邮箱）与**应用密码**，打开「多端同步」即可；应用密码使用 Android Keystore（AES/GCM）加密后保存在本机，不落明文。
-  - 云端只读写你自己坚果云账户 `我的文件 → babycare` 目录中的 `babycare-sync.json`（WebDAV 地址 `https://dav.jianguoyun.com/dav/babycare/babycare-sync.json`），不经过任何第三方服务器。首次上传会自动用 `MKCOL` 创建 `babycare` 目录，无需手动新建。
+  - 云端只读写你自己坚果云账户 `我的文件 → babycare` 目录中的 `babycare-sync.json`（WebDAV 地址 `https://dav.jianguoyun.com/dav/babycare/babycare-sync.json`），不经过任何第三方服务器。首次上传会自动用 `MKCOL` 创建 `babycare` 目录，无需手动新建。坚果云在父目录 `babycare` 不存在时，`GET` 同步文件和 `PUT` 新文件都会返回 `409 Conflict`（AncestorsNotFound，标准 WebDAV 语义为「父集合不存在」，并不是多设备冲突）：`GET` 的 404/409 都视为「云端还没有文件」，随后 `MKCOL` 建目录再上传；`PUT` 的 404/409 会清缓存重建目录并重试一次；对已存在目录重复 `MKCOL` 返回 409 或 3xx 时用 `PROPFIND Depth: 0` 确认目录确实存在，不再误报「正在被其他设备修改」。
   - 自动同步时机：打开 / 回到前台立即同步；前台每 30 秒检查一次云端；新增、编辑、删除、清空记录后约 0.8 秒自动上传；设置页可随时点「立即同步」。
   - **按最新修改时间合并**：每条记录有跨设备稳定 `uid` 与 `updatedAt`，同一 `uid` 取 `updatedAt` 更新的一方；时间戳相同则 tombstone（删除标记）优先，再按内容指纹字典序裁决，保证多端结果确定、收敛。
   - **合并绝不删除本机数据**：先做「本机 ∪ 云端」并集再写回本机，只插入/更新、从不执行 SQL `DELETE`；远端缺失的本机记录原样保留并会重新上传。拉取成功但上传失败时，已合并的新记录也已保存在本机，下次继续上传。
@@ -61,7 +61,7 @@
 2. 打开 App「设置 → 坚果云多端同步」，填写坚果云账号（常用邮箱）与应用密码，打开「多端同步」开关或直接点「☁️ 立即同步」。状态栏显示「上次同步成功」即已生效。
 3. 在另一台手机安装同一 App，填写**相同的坚果云账号与应用密码**并开启同步。打开应用或回到前台时会自动拉取并合并；两端都保持前台时最多约 30 秒即可看到对方新增的记录。
 
-云端文件固定为 `https://dav.jianguoyun.com/dav/babycare/babycare-sync.json`（在坚果云「我的文件」下可见 `babycare` 文件夹及其中的 `babycare-sync.json`）。坚果云不允许直接在 WebDAV 根目录创建文件，因此 App 会在首次上传前自动创建 `babycare` 子目录（目录已存在时服务器返回 405 也视为就绪）；如果上传仍返回 404，会重新创建目录后再重试一次，并显示中文错误提示而不是原始 XML。请勿手动编辑同步文件；如果手动改坏或放入了不兼容的新版本格式，App 会报错并停止同步而不会覆盖它，删除/还原该文件后即可恢复。
+云端文件固定为 `https://dav.jianguoyun.com/dav/babycare/babycare-sync.json`（在坚果云「我的文件」下可见 `babycare` 文件夹及其中的 `babycare-sync.json`）。坚果云不允许直接在 WebDAV 根目录创建文件，因此 App 会在首次上传前自动创建 `babycare` 子目录（目录已存在时服务器返回 405 也视为就绪；目录不存在时 `GET`/`PUT` 返回的 409 会按「云端为空 / 父目录缺失」处理，而不是误报多设备冲突）；如果上传仍返回 404/409，会重新创建目录后再重试一次，并显示中文错误提示而不是原始 XML。请勿手动编辑同步文件；如果手动改坏或放入了不兼容的新版本格式，App 会报错并停止同步而不会覆盖它，删除/还原该文件后即可恢复。
 
 > 早期版本曾尝试写入根目录 `/dav/babycare-sync.json` 并遇到 HTTP 404，当时上传从未成功，云端不会残留旧文件，升级后直接点「立即同步」即可。
 
@@ -124,7 +124,7 @@ app/src/main/java/com/babycare/app/
     ├── TodayScreen.kt / TrendsScreen.kt / ScheduleScreen.kt / SettingsScreen.kt
 app/src/test/java/com/babycare/app/
 ├── LogicTest.kt                # 12 个原有逻辑测试
-├── SyncTest.kt                 # 46 个同步测试（合并、v1/v2 编解码、疫苗同步、引擎冲突/离线、WebDAV 客户端）
+├── SyncTest.kt                 # 52 个同步测试（合并、v1/v2 编解码、疫苗同步、引擎冲突/离线、WebDAV 客户端与 409/MKCOL/PROPFIND）
 └── VaccineTest.kt              # 14 个疫苗测试（2026 程序表、状态、预约覆盖、可选程序、HPV、自定义疫苗、提醒时间、摘要）
 ```
 
@@ -142,7 +142,7 @@ $env:Path = "$env:JAVA_HOME\bin;C:\Users\Wade\tools\gradle-9.9.1\bin;$env:Path"
 # cmd /c mklink /J C:\Users\Wade\babycare_build "C:\Users\Wade\Documents\默认项目\babycare"
 cd C:\Users\Wade\babycare_build
 gradle.bat --no-daemon assembleDebug        # 生成 app/build/outputs/apk/debug/app-debug.apk
-gradle.bat --no-daemon testDebugUnitTest    # 72 个单元测试（12 逻辑 + 46 同步/WebDAV + 14 疫苗）
+gradle.bat --no-daemon testDebugUnitTest    # 78 个单元测试（12 逻辑 + 52 同步/WebDAV + 14 疫苗）
 ```
 
 > `gradle.properties` 已加 `android.overridePathCheck=true`，因此在中文路径下 `assembleDebug` 也能直接成功；但单元测试建议在 ASCII 路径（目录联接即可）下运行。项目自带的 `gradlew.bat` 在包含中文的路径下会因批处理脚本编码问题找不到 wrapper jar，请改用上面的目录联接或本机 `gradle`。
