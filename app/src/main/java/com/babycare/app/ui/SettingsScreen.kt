@@ -57,12 +57,15 @@ private val QUICK_INTERVALS = listOf(120 to "2小时", 150 to "2.5小时", 180 t
 fun SettingsScreen(
     settings: AppSettings,
     recordsCount: Int,
+    vaccinesCount: Int,
     notificationGranted: Boolean,
     onUpdateName: (String) -> Unit,
     onUpdateBirthDate: (String) -> Unit,
     onUpdateCaregiver: (String) -> Unit,
     onSetReminderEnabled: (Boolean) -> Unit,
     onSetInterval: (Int) -> Unit,
+    onSetVaccineReminderEnabled: (Boolean) -> Unit,
+    onSetVaccineReminderDays: (Int) -> Unit,
     onRequestNotificationPermission: () -> Unit,
     onSendTestNotification: () -> Unit,
     onClearAll: () -> Unit,
@@ -342,11 +345,105 @@ fun SettingsScreen(
             )
         }
 
+        // 疫苗提醒
+        SectionCard {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "疫苗接种提醒",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        color = AppColors.TextPrimary
+                    )
+                    Text(
+                        text = "按出生日期与 2026 年版免疫规划自动排期",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AppColors.TextSecondary
+                    )
+                }
+                Switch(
+                    checked = settings.vaccineReminderEnabled,
+                    onCheckedChange = onSetVaccineReminderEnabled,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = AppColors.Rose,
+                        uncheckedThumbColor = Color.White,
+                        uncheckedTrackColor = Color(0xFFE5DAD4),
+                        uncheckedBorderColor = Color.Transparent
+                    )
+                )
+            }
+            if (settings.vaccineReminderEnabled && !notificationGranted) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "⚠️ 通知权限未开启，疫苗提醒到点后不会显示。可在上方「喂奶提醒」卡片里开启通知权限。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AppColors.PeachText
+                )
+            }
+            Spacer(Modifier.height(12.dp))
+            Text(
+                text = "提前提醒天数",
+                style = MaterialTheme.typography.titleMedium,
+                color = AppColors.TextPrimary
+            )
+            Spacer(Modifier.height(6.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                listOf(1, 3, 7).forEach { days ->
+                    FilterChip(
+                        selected = settings.vaccineReminderDays == days,
+                        onClick = { onSetVaccineReminderDays(days) },
+                        label = { Text("提前 $days 天") },
+                        shape = RoundedCornerShape(50),
+                        colors = FilterChipDefaults.filterChipColors(
+                            containerColor = Color(0xFFFAF4F0),
+                            labelColor = AppColors.TextSecondary,
+                            selectedContainerColor = AppColors.Rose,
+                            selectedLabelColor = Color.White
+                        )
+                    )
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                StepChip("− 1天") {
+                    onSetVaccineReminderDays(settings.vaccineReminderDays - 1)
+                }
+                Text(
+                    text = "提前 ${settings.vaccineReminderDays} 天 + 当天",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                    color = if (settings.vaccineReminderEnabled) AppColors.TextPrimary else AppColors.TextHint,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                    modifier = Modifier.width(132.dp)
+                )
+                StepChip("+ 1天") {
+                    onSetVaccineReminderDays(settings.vaccineReminderDays + 1)
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = "每个待接种的疫苗会在建议接种日期前 ${settings.vaccineReminderDays} 天和当天上午 9:00 各提醒一次；同一天多种疫苗合并成一条通知。标记已接种、修改预约日期或更改出生日期后会自动重新安排。",
+                style = MaterialTheme.typography.bodySmall,
+                color = AppColors.TextSecondary
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = "疫苗日程依据《国家免疫规划疫苗儿童免疫程序（2026 年版）》整理（含 13 周岁女孩 2vHPV），可在「日程 → 疫苗接种」中查看、记录与添加自费 / 自定义疫苗；各地门诊可能有自费替代疫苗或补种安排，请以医生建议为准。",
+                style = MaterialTheme.typography.bodySmall,
+                color = AppColors.TextHint
+            )
+        }
+
         // 坚果云 WebDAV 多端同步
         SectionCard {
             CardTitle("坚果云多端同步")
             Text(
-                text = "通过坚果云 WebDAV 在同一账户的多台手机之间自动合并记录：每条记录按最新修改时间合并，较新的修改覆盖较旧的修改；合并不会删除本机已有记录。断网时照常记录，联网后自动补传。",
+                text = "通过坚果云 WebDAV 在同一账户的多台手机之间自动合并喂养记录与疫苗接种记录：每条记录按最新修改时间合并，较新的修改覆盖较旧的修改；合并不会删除本机已有记录。断网时照常记录，联网后自动补传。",
                 style = MaterialTheme.typography.bodySmall,
                 color = AppColors.TextSecondary
             )
@@ -533,8 +630,8 @@ fun SettingsScreen(
                         color = AppColors.TextPrimary
                     )
                     Text(
-                        text = if (settings.syncEnabled) "共 $recordsCount 条记录 · 已开启坚果云同步"
-                        else "共 $recordsCount 条记录，仅保存在本机",
+                        text = "日常记录 $recordsCount 条 · 疫苗记录 $vaccinesCount 条" +
+                            if (settings.syncEnabled) " · 已开启坚果云同步" else "，仅保存在本机",
                         style = MaterialTheme.typography.bodySmall,
                         color = AppColors.TextSecondary
                     )
@@ -559,7 +656,7 @@ fun SettingsScreen(
             )
             Spacer(Modifier.height(6.dp))
             Text(
-                text = "一个简单、本地优先的宝宝喂养与睡眠记录工具：喂奶提醒、亲喂 / 母乳瓶喂 / 配方奶 / 辅食（含辅食类型）、睡眠、尿布、洗澡、测量与随记，近 7 / 14 天趋势，以及可选的坚果云 WebDAV 多端同步（按最新修改时间合并记录）。",
+                text = "一个简单、本地优先的宝宝喂养与睡眠记录工具：喂奶提醒、亲喂 / 母乳瓶喂 / 配方奶 / 辅食（含辅食类型）、睡眠、尿布、洗澡、测量与随记，近 7 / 14 天趋势，依据 2026 年版国家免疫规划的疫苗接种日程提醒与接种记录（含自费 / 自定义疫苗），以及可选的坚果云 WebDAV 多端同步（按最新修改时间合并记录，含疫苗记录）。",
                 style = MaterialTheme.typography.bodyMedium,
                 color = AppColors.TextSecondary
             )
@@ -582,7 +679,7 @@ fun SettingsScreen(
             title = { Text("清空所有记录？", color = AppColors.TextPrimary) },
             text = {
                 Text(
-                    text = "将删除全部 $recordsCount 条喂养、睡眠等记录，清空后无法恢复。" +
+                    text = "将删除全部 $recordsCount 条喂养、睡眠等日常记录（疫苗记录不受影响），清空后无法恢复。" +
                         if (settings.syncEnabled) {
                             "\n\n已开启坚果云同步：清空操作会同步到同一坚果云账户的其他设备。"
                         } else "",

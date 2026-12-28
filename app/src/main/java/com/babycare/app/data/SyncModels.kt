@@ -4,8 +4,14 @@ import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 
-/** 当前同步文件格式版本。格式不兼容时宁可停止同步，也不覆盖云端数据。 */
-const val SYNC_SCHEMA_VERSION = 1
+/**
+ * 当前同步文件格式版本。
+ * - v1：只有 `records`（喂养等日常记录）。
+ * - v2：新增 `vaccines`（疫苗接种记录）；仍能读取 v1 并自动升级上传为 v2。
+ * 遇到高于 [SYNC_SCHEMA_VERSION] 的版本宁可停止同步，也不覆盖云端数据。
+ */
+const val SYNC_SCHEMA_VERSION = 2
+const val SYNC_SCHEMA_VERSION_V1 = 1
 
 /** 云端同步文件中一条记录的结构（纯 Kotlin，可在 JVM 单元测试中直接使用）。 */
 data class SyncRecord(
@@ -115,41 +121,111 @@ object SyncMerge {
     }
 }
 
+/** 疫苗记录的合并规则（与 [SyncMerge] 相同：并集、较新者胜出、同时间 tombstone 优先、内容指纹裁决）。 */
+object VaccineMerge {
+
+    fun winner(a: VaccineRecord, b: VaccineRecord): VaccineRecord {
+        require(a.uid == b.uid) { "uid mismatch: ${a.uid} vs ${b.uid}" }
+        if (a.updatedAt != b.updatedAt) return if (a.updatedAt > b.updatedAt) a else b
+        if (a.deleted != b.deleted) return if (a.deleted) a else b
+        return if (a.contentKey() >= b.contentKey()) a else b
+    }
+
+    fun merge(local: List<VaccineRecord>, remote: List<VaccineRecord>): List<VaccineRecord> {
+        val byUid = HashMap<String, VaccineRecord>(local.size + remote.size)
+        for (r in local) {
+            val old = byUid[r.uid]
+            byUid[r.uid] = if (old == null) r else winner(old, r)
+        }
+        for (r in remote) {
+            val old = byUid[r.uid]
+            byUid[r.uid] = if (old == null) r else winner(old, r)
+        }
+        return byUid.values.sortedBy { it.uid }
+    }
+}
+
+/** 同步文件里的全部数据：日常记录 + 疫苗接种记录。 */
+data class SyncSnapshot(
+    val records: List<SyncRecord> = emptyList(),
+    val vaccines: List<VaccineRecord> = emptyList(),
+    /** 这份快照来自哪个版本的云端文件（v1 读取后会在下次同步时升级上传为 v2）。 */
+    val schemaVersion: Int = SYNC_SCHEMA_VERSION
+)
+
 class SyncFormatException(message: String) : Exception(message)
 
 /** 云端同步文件（JSON）编解码。解析失败必须抛异常，由调用方中止同步，避免用半截数据覆盖云端。 */
 object SyncCodec {
 
-    fun encode(records: List<SyncRecord>, now: Long = System.currentTimeMillis()): String {
-        val array = JSONArray()
-        for (r in records.sortedBy { it.uid }) {
-            val o = JSONObject()
-            o.put("uid", r.uid)
-            o.put("type", r.type.name)
-            o.put("startTime", r.startTime)
-            r.endTime?.let { o.put("endTime", it) }
-            r.amountMl?.let { o.put("amountMl", it) }
-            r.durationMin?.let { o.put("durationMin", it) }
-            r.subtype?.let { o.put("subtype", it) }
-            r.foodType?.let { o.put("foodType", it) }
-            r.foodName?.let { o.put("foodName", it) }
-            r.weightKg?.takeIf { it.isFinite() }?.let { o.put("weightKg", it) }
-            r.heightCm?.takeIf { it.isFinite() }?.let { o.put("heightCm", it) }
-            r.note?.let { o.put("note", it) }
-            r.caregiver?.let { o.put("caregiver", it) }
-            o.put("updatedAt", r.updatedAt)
-            o.put("deleted", r.deleted)
-            array.put(o)
+    /** 兼容旧调用：只编码日常记录（疫苗列表为空），新代码应使用 [encodeSnapshot]。 */
+    fun encode(records: List<SyncRecord>, now: Long = System.currentTimeMillis()): String =
+        encodeSnapshot(SyncSnapshot(records = records), now)
+
+    fun encodeSnapshot(snapshot: SyncSnapshot, now: Long = System.currentTimeMillis()): String {
+        val recordsArray = JSONArray()
+        for (r in snapshot.records.sortedBy { it.uid }) {
+            recordsArray.put(recordToJson(r))
+        }
+        val vaccinesArray = JSONArray()
+        for (v in snapshot.vaccines.sortedBy { it.uid }) {
+            vaccinesArray.put(vaccineToJson(v))
         }
         return JSONObject()
             .put("schemaVersion", SYNC_SCHEMA_VERSION)
             .put("updatedAt", now)
-            .put("records", array)
+            .put("records", recordsArray)
+            .put("vaccines", vaccinesArray)
             .toString()
     }
 
+    private fun recordToJson(r: SyncRecord): JSONObject = JSONObject().apply {
+        put("uid", r.uid)
+        put("type", r.type.name)
+        put("startTime", r.startTime)
+        r.endTime?.let { put("endTime", it) }
+        r.amountMl?.let { put("amountMl", it) }
+        r.durationMin?.let { put("durationMin", it) }
+        r.subtype?.let { put("subtype", it) }
+        r.foodType?.let { put("foodType", it) }
+        r.foodName?.let { put("foodName", it) }
+        r.weightKg?.takeIf { it.isFinite() }?.let { put("weightKg", it) }
+        r.heightCm?.takeIf { it.isFinite() }?.let { put("heightCm", it) }
+        r.note?.let { put("note", it) }
+        r.caregiver?.let { put("caregiver", it) }
+        put("updatedAt", r.updatedAt)
+        put("deleted", r.deleted)
+    }
+
+    private fun vaccineToJson(v: VaccineRecord): JSONObject = JSONObject().apply {
+        put("uid", v.uid)
+        put("doseKey", v.doseKey)
+        put("name", v.name)
+        put("doseLabel", v.doseLabel)
+        put("dateEpochDay", v.dateEpochDay)
+        put("status", v.status.name)
+        v.place?.let { put("place", it) }
+        v.batchNo?.let { put("batchNo", it) }
+        v.reaction?.let { put("reaction", it) }
+        v.note?.let { put("note", it) }
+        put("selfPaid", v.selfPaid)
+        put("custom", v.custom)
+        put("updatedAt", v.updatedAt)
+        put("deleted", v.deleted)
+    }
+
+    /** 兼容旧调用：只返回日常记录。 */
     @Throws(SyncFormatException::class)
-    fun decode(text: String): List<SyncRecord> {
+    fun decode(text: String): List<SyncRecord> = decodeSnapshot(text).records
+
+    /**
+     * 解析同步文件。
+     * - v1（旧版）：没有 `vaccines`，按空列表处理；
+     * - v2：必须同时包含 `records` 与 `vaccines` 数组；
+     * - 其他版本或不完整/损坏的字段一律抛 [SyncFormatException]，由同步引擎中止上传。
+     */
+    @Throws(SyncFormatException::class)
+    fun decodeSnapshot(text: String): SyncSnapshot {
         val root: JSONObject = try {
             JSONObject(text)
         } catch (e: JSONException) {
@@ -160,22 +236,34 @@ object SyncCodec {
             throw SyncFormatException("云端同步文件缺少版本信息，已停止同步以保护数据")
         }
         val schema = schemaValue.toInt()
-        if (schema != SYNC_SCHEMA_VERSION) {
+        if (schema < SYNC_SCHEMA_VERSION_V1 || schema > SYNC_SCHEMA_VERSION) {
             throw SyncFormatException(
-                "云端同步数据版本为 v$schema，当前应用仅支持 v$SYNC_SCHEMA_VERSION；为避免覆盖较新数据已停止同步，请升级应用"
+                "云端同步数据版本为 v$schema，当前应用仅支持 v1–v$SYNC_SCHEMA_VERSION；为避免覆盖较新数据已停止同步，请升级应用"
             )
         }
         val array = root.opt("records")
         if (array !is JSONArray) {
             throw SyncFormatException("云端同步文件缺少记录列表，已停止同步以保护数据")
         }
-        val result = ArrayList<SyncRecord>(array.length())
+        val records = ArrayList<SyncRecord>(array.length())
         for (i in 0 until array.length()) {
             val o = array.opt(i)
             if (o !is JSONObject) throw SyncFormatException("云端同步文件第 ${i + 1} 条记录格式不正确")
-            result.add(parseRecord(o, i))
+            records.add(parseRecord(o, i))
         }
-        return result
+        val vaccines = ArrayList<VaccineRecord>()
+        if (schema >= SYNC_SCHEMA_VERSION) {
+            val vaccineArray = root.opt("vaccines")
+            if (vaccineArray !is JSONArray) {
+                throw SyncFormatException("云端同步文件缺少疫苗记录列表，已停止同步以保护数据")
+            }
+            for (i in 0 until vaccineArray.length()) {
+                val o = vaccineArray.opt(i)
+                if (o !is JSONObject) throw SyncFormatException("云端同步文件第 ${i + 1} 条疫苗记录格式不正确")
+                vaccines.add(parseVaccine(o, i))
+            }
+        }
+        return SyncSnapshot(records = records, vaccines = vaccines, schemaVersion = schema)
     }
 
     private fun parseRecord(o: JSONObject, index: Int): SyncRecord {
@@ -225,6 +313,51 @@ object SyncCodec {
         }
     }
 
+    private fun parseVaccine(o: JSONObject, index: Int): VaccineRecord {
+        val where = "第 ${index + 1} 条疫苗记录"
+        try {
+            val uid = o.opt("uid")
+            if (uid !is String || uid.isBlank()) throw SyncFormatException("$where 缺少 uid")
+            val doseKey = o.opt("doseKey")
+            if (doseKey !is String || doseKey.isBlank()) throw SyncFormatException("$where 缺少剂次标识")
+            val name = o.opt("name")
+            if (name !is String || name.isBlank()) throw SyncFormatException("$where 缺少疫苗名称")
+            val doseLabel = o.opt("doseLabel")
+            if (doseLabel !is String) throw SyncFormatException("$where 缺少剂次名称")
+            val dateEpochDay = o.opt("dateEpochDay")
+            if (dateEpochDay !is Number) throw SyncFormatException("$where 缺少日期")
+            val statusName = o.opt("status")
+            if (statusName !is String) throw SyncFormatException("$where 缺少接种状态")
+            val status = VaccineStatus.entries.firstOrNull { it.name == statusName }
+                ?: throw SyncFormatException("$where 的接种状态无法识别：$statusName")
+            return VaccineRecord(
+                uid = uid,
+                doseKey = doseKey,
+                name = name,
+                doseLabel = doseLabel,
+                dateEpochDay = dateEpochDay.toLong(),
+                status = status,
+                place = o.nullableString("place", where),
+                batchNo = o.nullableString("batchNo", where),
+                reaction = o.nullableString("reaction", where),
+                note = o.nullableString("note", where),
+                selfPaid = o.booleanField("selfPaid", where),
+                custom = o.booleanField("custom", where),
+                updatedAt = o.nullableLong("updatedAt", where) ?: 0L,
+                deleted = o.booleanField("deleted", where)
+            )
+        } catch (e: JSONException) {
+            throw SyncFormatException("$where 无法解析：${e.message ?: "格式错误"}")
+        }
+    }
+
+    private fun JSONObject.booleanField(key: String, where: String): Boolean {
+        if (isAbsent(key)) return false
+        val v = opt(key)
+        if (v !is Boolean) throw SyncFormatException("$where 的 $key 字段格式不正确")
+        return v
+    }
+
     private fun JSONObject.isAbsent(key: String): Boolean = !has(key) || isNull(key)
 
     private fun JSONObject.nullableString(key: String, where: String): String? {
@@ -264,6 +397,12 @@ interface SyncLocalStore {
 
     /** 把合并结果写回本机（只插入或更新，绝不物理删除任何行），返回实际变更的行数。 */
     fun applyMergedForSync(records: List<SyncRecord>): Int
+
+    /** 本机所有疫苗记录（含 tombstone）。默认空实现，便于只测试日常记录的旧替身继续使用。 */
+    fun loadVaccinesForSync(): List<VaccineRecord> = emptyList()
+
+    /** 把疫苗记录的合并结果写回本机（只插入或更新，绝不物理删除任何行）。 */
+    fun applyMergedVaccinesForSync(vaccines: List<VaccineRecord>): Int = 0
 }
 
 data class RemoteFile(val content: ByteArray, val etag: String?)

@@ -34,9 +34,40 @@ class DbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_V
         )
         db.execSQL("CREATE INDEX idx_records_start ON $TABLE_RECORDS (start_time)")
         db.execSQL("CREATE UNIQUE INDEX idx_records_uid ON $TABLE_RECORDS (uid)")
+        createVaccineSchema(db)
+    }
+
+    private fun createVaccineSchema(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS $TABLE_VACCINES (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                uid TEXT NOT NULL,
+                dose_key TEXT NOT NULL,
+                name TEXT NOT NULL,
+                dose_label TEXT NOT NULL,
+                date_epoch_day INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                place TEXT,
+                batch_no TEXT,
+                reaction TEXT,
+                note TEXT,
+                self_paid INTEGER NOT NULL DEFAULT 0,
+                custom INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0,
+                deleted INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_vaccines_date ON $TABLE_VACCINES (date_epoch_day)")
+        db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS idx_vaccines_uid ON $TABLE_VACCINES (uid)")
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 3) {
+            // v2 -> v3：新增疫苗接种记录表，原有记录与设置不受影响。
+            createVaccineSchema(db)
+        }
         if (oldVersion < 2) {
             // v1 -> v2：增加跨设备稳定 ID、最后修改时间与软删除标记；已有记录全部保留并分配随机 UUID。
             db.execSQL("ALTER TABLE $TABLE_RECORDS ADD COLUMN uid TEXT")
@@ -61,8 +92,9 @@ class DbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_V
 
     companion object {
         const val DB_NAME = "babycare.db"
-        const val DB_VERSION = 2
+        const val DB_VERSION = 3
         const val TABLE_RECORDS = "records"
+        const val TABLE_VACCINES = "vaccine_records"
     }
 }
 
@@ -157,6 +189,178 @@ class Repository(context: Context) : SyncLocalStore {
         ).use { c ->
             return if (c.moveToFirst()) c.getLong(0) else null
         }
+    }
+
+    // ---------------------------------------------------------------- 疫苗接种记录
+
+    /** 界面可见的疫苗记录（不含软删除的 tombstone）。 */
+    fun getAllVaccines(): List<VaccineRecord> {
+        val list = ArrayList<VaccineRecord>()
+        helper.readableDatabase.query(
+            DbHelper.TABLE_VACCINES,
+            null,
+            "deleted = 0",
+            null,
+            null,
+            null,
+            "date_epoch_day ASC, id ASC"
+        ).use { c ->
+            while (c.moveToNext()) list.add(c.toVaccineRecord())
+        }
+        return list
+    }
+
+    /** 新增疫苗记录：生成/沿用 uid，刷新 updated_at 并清除删除标记。 */
+    fun insertVaccine(record: VaccineRecord): Long {
+        val now = System.currentTimeMillis()
+        val uid = record.uid.ifBlank { UUID.randomUUID().toString() }
+        val doseKey = record.doseKey.ifBlank {
+            if (record.custom) "custom:$uid" else throw IllegalArgumentException("规划内疫苗缺少剂次标识")
+        }
+        val normalized = record.copy(uid = uid, doseKey = doseKey, updatedAt = now, deleted = false)
+        return helper.writableDatabase.insertOrThrow(DbHelper.TABLE_VACCINES, null, normalized.toVaccineValues())
+    }
+
+    /** 编辑疫苗记录：保留原有 uid，刷新 updated_at。 */
+    fun updateVaccine(record: VaccineRecord): Int {
+        val now = System.currentTimeMillis()
+        val uid = record.uid.takeIf { it.isNotBlank() }
+            ?: findVaccineUidById(record.id)
+            ?: UUID.randomUUID().toString()
+        val normalized = record.copy(uid = uid, updatedAt = now, deleted = false)
+        return helper.writableDatabase.update(
+            DbHelper.TABLE_VACCINES,
+            normalized.toVaccineValues(),
+            "id = ?",
+            arrayOf(record.id.toString())
+        )
+    }
+
+    /** 删除疫苗记录：只写软删除标记并刷新 updated_at，不物理删除。 */
+    fun deleteVaccine(id: Long): Int {
+        val values = ContentValues().apply {
+            put("deleted", 1)
+            put("updated_at", System.currentTimeMillis())
+        }
+        return helper.writableDatabase.update(
+            DbHelper.TABLE_VACCINES,
+            values,
+            "id = ?",
+            arrayOf(id.toString())
+        )
+    }
+
+    override fun loadVaccinesForSync(): List<VaccineRecord> {
+        val db = helper.writableDatabase
+        val rows = ArrayList<VaccineRecord>()
+        db.query(DbHelper.TABLE_VACCINES, null, null, null, null, null, "uid ASC, id ASC").use { c ->
+            while (c.moveToNext()) rows.add(c.toVaccineRecord())
+        }
+        val now = System.currentTimeMillis()
+        return rows.map { r ->
+            if (r.uid.isBlank()) {
+                val fixed = r.copy(
+                    uid = UUID.randomUUID().toString(),
+                    updatedAt = if (r.updatedAt > 0L) r.updatedAt else now
+                )
+                db.update(DbHelper.TABLE_VACCINES, fixed.toVaccineValues(), "id = ?", arrayOf(r.id.toString()))
+                fixed
+            } else {
+                r
+            }
+        }
+    }
+
+    override fun applyMergedVaccinesForSync(vaccines: List<VaccineRecord>): Int {
+        val db = helper.writableDatabase
+        db.beginTransaction()
+        try {
+            val existing = HashMap<String, VaccineRecord>()
+            db.query(DbHelper.TABLE_VACCINES, null, null, null, null, null, null).use { c ->
+                while (c.moveToNext()) {
+                    val row = c.toVaccineRecord()
+                    if (row.uid.isNotBlank()) existing[row.uid] = row
+                }
+            }
+            var changed = 0
+            for (incoming in vaccines) {
+                val local = existing[incoming.uid]
+                if (local == null) {
+                    db.insertOrThrow(DbHelper.TABLE_VACCINES, null, incoming.copy(id = 0L).toVaccineValues())
+                    changed++
+                } else {
+                    val winner = VaccineMerge.winner(local, incoming)
+                    if (winner != local) {
+                        db.update(
+                            DbHelper.TABLE_VACCINES,
+                            winner.copy(id = local.id).toVaccineValues(),
+                            "id = ?",
+                            arrayOf(local.id.toString())
+                        )
+                        changed++
+                    }
+                }
+            }
+            db.setTransactionSuccessful()
+            return changed
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    private fun findVaccineUidById(id: Long): String? {
+        if (id <= 0L) return null
+        helper.readableDatabase.query(
+            DbHelper.TABLE_VACCINES,
+            arrayOf("uid"),
+            "id = ?",
+            arrayOf(id.toString()),
+            null,
+            null,
+            null,
+            "1"
+        ).use { c ->
+            return if (c.moveToFirst() && !c.isNull(0)) c.getString(0) else null
+        }
+    }
+
+    private fun Cursor.toVaccineRecord(): VaccineRecord {
+        val status = VaccineStatus.entries.firstOrNull { it.name == getStringOrNull("status") }
+            ?: VaccineStatus.PLANNED
+        return VaccineRecord(
+            id = getLong(getColumnIndexOrThrow("id")),
+            uid = getStringOrNull("uid") ?: "",
+            doseKey = getStringOrNull("dose_key") ?: "",
+            name = getStringOrNull("name") ?: "",
+            doseLabel = getStringOrNull("dose_label") ?: "",
+            dateEpochDay = getLong(getColumnIndexOrThrow("date_epoch_day")),
+            status = status,
+            place = getStringOrNull("place"),
+            batchNo = getStringOrNull("batch_no"),
+            reaction = getStringOrNull("reaction"),
+            note = getStringOrNull("note"),
+            selfPaid = (getIntOrNull("self_paid") ?: 0) != 0,
+            custom = (getIntOrNull("custom") ?: 0) != 0,
+            updatedAt = getLongOrNull("updated_at") ?: 0L,
+            deleted = (getIntOrNull("deleted") ?: 0) != 0
+        )
+    }
+
+    private fun VaccineRecord.toVaccineValues(): ContentValues = ContentValues().apply {
+        put("uid", uid)
+        put("dose_key", doseKey)
+        put("name", name)
+        put("dose_label", doseLabel)
+        put("date_epoch_day", dateEpochDay)
+        put("status", status.name)
+        putNullable("place", place)
+        putNullable("batch_no", batchNo)
+        putNullable("reaction", reaction)
+        putNullable("note", note)
+        put("self_paid", if (selfPaid) 1 else 0)
+        put("custom", if (custom) 1 else 0)
+        put("updated_at", updatedAt)
+        put("deleted", if (deleted) 1 else 0)
     }
 
     /** 同步读取：包含已软删除的行（tombstone 需要继续参与合并），并修复缺失 uid 的历史行。 */

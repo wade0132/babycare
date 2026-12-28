@@ -88,5 +88,11 @@ class SyncManager(context: Context) {
 
         override fun applyMergedForSync(records: List<SyncRecord>): Int =
             delegate.applyMergedForSync(records).also { changed += it }
+
+        override fun loadVaccinesForSync(): List<com.babycare.app.data.VaccineRecord> =
+            delegate.loadVaccinesForSync()
+
+        override fun applyMergedVaccinesForSync(vaccines: List<com.babycare.app.data.VaccineRecord>): Int =
+            delegate.applyMergedVaccinesForSync(vaccines).also { changed += it }
     }
 }

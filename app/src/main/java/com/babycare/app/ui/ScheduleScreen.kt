@@ -39,6 +39,9 @@ import com.babycare.app.data.AppSettings
 import com.babycare.app.data.Record
 import com.babycare.app.data.Stats
 import com.babycare.app.data.TimeText
+import com.babycare.app.data.VaccineLogic
+import com.babycare.app.data.VaccineRecord
+import com.babycare.app.data.VaccineReminderLogic
 import java.time.LocalDate
 
 private val QUICK_INTERVALS = listOf(120 to "2小时", 150 to "2.5小时", 180 to "3小时", 240 to "4小时")
@@ -47,6 +50,7 @@ private val QUICK_INTERVALS = listOf(120 to "2小时", 150 to "2.5小时", 180 t
 @Composable
 fun ScheduleScreen(
     records: List<Record>,
+    vaccines: List<VaccineRecord>,
     settings: AppSettings,
     selectedDate: LocalDate,
     now: Long,
@@ -55,6 +59,7 @@ fun ScheduleScreen(
     onEditRecord: (Record) -> Unit,
     onToggleReminder: (Boolean) -> Unit,
     onSetInterval: (Int) -> Unit,
+    onOpenVaccines: () -> Unit,
     onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -62,6 +67,17 @@ fun ScheduleScreen(
     val dayRecords = remember(records, selectedDate) { Stats.recordsOnDate(records, selectedDate) }
     val next = settings.nextReminderAt
     val showReminderInDay = selectedDate == today && settings.reminderEnabled && next > 0L
+    val vaccineSchedule = remember(vaccines, settings.birthDate, today) {
+        VaccineLogic.buildSchedule(vaccines, Fmt.parseDate(settings.birthDate), today)
+    }
+    val vaccineSummary = VaccineLogic.summaryText(vaccineSchedule, today)
+    val nextVaccineReminder = remember(vaccineSchedule, now, settings.vaccineReminderEnabled, settings.vaccineReminderDays) {
+        if (settings.vaccineReminderEnabled) {
+            VaccineReminderLogic.nextReminder(vaccineSchedule, now, settings.vaccineReminderDays)
+        } else {
+            null
+        }
+    }
 
     Column(
         modifier = modifier
@@ -169,6 +185,74 @@ fun ScheduleScreen(
             )
         }
 
+        // 疫苗接种日程入口
+        SectionCard(onClick = onOpenVaccines) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                EmojiBadge(emoji = "💉", bg = AppColors.RoseSoft, size = 42.dp, emojiSize = 21.sp)
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "疫苗接种",
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                            color = AppColors.TextPrimary
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        if (vaccineSchedule.overdue.isNotEmpty()) {
+                            Text(
+                                text = "逾期 ${vaccineSchedule.overdue.size}",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                color = Color(0xFFB3261E),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .background(Color(0xFFFFE6E3))
+                                    .padding(horizontal = 8.dp, vertical = 2.dp)
+                            )
+                        } else if (vaccineSchedule.dueSoon.isNotEmpty()) {
+                            Text(
+                                text = "近 14 天 ${vaccineSchedule.dueSoon.size}",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                color = AppColors.PeachText,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .background(AppColors.PeachBg)
+                                    .padding(horizontal = 8.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        text = vaccineSummary
+                            ?: "设置宝宝出生日期后，按 2026 年版国家免疫规划生成接种日程",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (vaccineSchedule.overdue.isNotEmpty()) Color(0xFFB3261E) else AppColors.TextSecondary
+                    )
+                    if (nextVaccineReminder != null) {
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = "🔔 下次疫苗提醒：${Fmt.reminderTimeLabel(nextVaccineReminder.triggerAt, now)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AppColors.RoseDark
+                        )
+                    }
+                    if (Fmt.parseDate(settings.birthDate) == null) {
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = "还没有设置出生日期，点这里查看并去设置 ›",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AppColors.Rose
+                        )
+                    }
+                }
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "查看 ›",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = AppColors.Rose
+                )
+            }
+        }
+
         DateSwitcher(
             date = selectedDate,
             today = today,
@@ -221,7 +305,8 @@ fun ScheduleScreen(
         }
 
         Text(
-            text = "提醒通过系统通知发出。请允许通知权限；手机重启后提醒会自动恢复。\n所有数据仅保存在本机。",
+            text = "提醒通过系统通知发出。请允许通知权限；手机重启后提醒会自动恢复。\n" +
+                if (settings.syncEnabled) "数据保存在本机，并同步到你自己的坚果云。" else "所有数据仅保存在本机。",
             style = MaterialTheme.typography.bodySmall,
             color = AppColors.TextSecondary,
             modifier = Modifier.padding(start = 4.dp, bottom = 16.dp)

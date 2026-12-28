@@ -15,12 +15,18 @@ data class AppSettings(
     /** 坚果云账号（邮箱）。 */
     val syncUsername: String = "",
     /** 本机是否已有可解密的应用密码（密文由 Android Keystore 保护，不暴露明文）。 */
-    val syncHasPassword: Boolean = false
+    val syncHasPassword: Boolean = false,
+    /** 疫苗接种日期提醒开关（按出生日期生成日程，提前 N 天与当天 09:00 通知）。 */
+    val vaccineReminderEnabled: Boolean = true,
+    /** 疫苗提醒提前天数。 */
+    val vaccineReminderDays: Int = 3
 ) {
     companion object {
         const val DEFAULT_BABY_NAME = "小芽"
         const val MIN_INTERVAL = 30
         const val MAX_INTERVAL = 720
+        const val MIN_VACCINE_REMINDER_DAYS = 1
+        const val MAX_VACCINE_REMINDER_DAYS = 14
     }
 }
 
@@ -49,7 +55,10 @@ class Prefs(context: Context) {
         adDoneDate = sp.getString(KEY_AD_DONE_DATE, "") ?: "",
         syncEnabled = sp.getBoolean(KEY_SYNC_ENABLED, false),
         syncUsername = sp.getString(KEY_SYNC_USERNAME, "") ?: "",
-        syncHasPassword = secrets.hasUsablePassword()
+        syncHasPassword = secrets.hasUsablePassword(),
+        vaccineReminderEnabled = sp.getBoolean(KEY_VACCINE_REMINDER_ENABLED, true),
+        vaccineReminderDays = sp.getInt(KEY_VACCINE_REMINDER_DAYS, 3)
+            .coerceIn(AppSettings.MIN_VACCINE_REMINDER_DAYS, AppSettings.MAX_VACCINE_REMINDER_DAYS)
     )
 
     fun save(settings: AppSettings) {
@@ -63,6 +72,8 @@ class Prefs(context: Context) {
             .putString(KEY_AD_DONE_DATE, settings.adDoneDate)
             .putBoolean(KEY_SYNC_ENABLED, settings.syncEnabled)
             .putString(KEY_SYNC_USERNAME, settings.syncUsername)
+            .putBoolean(KEY_VACCINE_REMINDER_ENABLED, settings.vaccineReminderEnabled)
+            .putInt(KEY_VACCINE_REMINDER_DAYS, settings.vaccineReminderDays)
             .apply()
     }
 
@@ -125,5 +136,7 @@ class Prefs(context: Context) {
         const val KEY_SYNC_LAST_ATTEMPT_AT = "sync_last_attempt_at"
         const val KEY_SYNC_LAST_ERROR = "sync_last_error"
         const val KEY_SYNC_LAST_ERROR_AT = "sync_last_error_at"
+        const val KEY_VACCINE_REMINDER_ENABLED = "vaccine_reminder_enabled"
+        const val KEY_VACCINE_REMINDER_DAYS = "vaccine_reminder_days"
     }
 }

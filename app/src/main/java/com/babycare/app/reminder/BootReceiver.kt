@@ -9,7 +9,10 @@ class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
             Intent.ACTION_BOOT_COMPLETED,
-            Intent.ACTION_MY_PACKAGE_REPLACED -> ReminderScheduler.ensureScheduledOnLaunch(context)
+            Intent.ACTION_MY_PACKAGE_REPLACED -> {
+                ReminderScheduler.ensureScheduledOnLaunch(context)
+                VaccineScheduler.ensureScheduledOnLaunch(context)
+            }
         }
     }
 }

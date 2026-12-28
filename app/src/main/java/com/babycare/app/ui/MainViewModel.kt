@@ -12,7 +12,12 @@ import com.babycare.app.data.Record
 import com.babycare.app.data.Repository
 import com.babycare.app.data.SyncErrorKind
 import com.babycare.app.data.SyncException
+import com.babycare.app.data.VaccineLogic
+import com.babycare.app.data.VaccineProgram
+import com.babycare.app.data.VaccineRecord
+import com.babycare.app.data.VaccineStatus
 import com.babycare.app.reminder.ReminderScheduler
+import com.babycare.app.reminder.VaccineScheduler
 import com.babycare.app.sync.SyncManager
 import com.babycare.app.sync.SyncOutcome
 import kotlinx.coroutines.CancellationException
@@ -20,6 +25,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.time.LocalDate
+import java.util.UUID
 
 /** 设置页展示的同步状态（运行态 + 上次结果）。 */
 data class SyncUiState(
@@ -41,6 +47,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     var records by mutableStateOf<List<Record>>(emptyList())
         private set
+    var vaccines by mutableStateOf<List<VaccineRecord>>(emptyList())
+        private set
     var settings by mutableStateOf(prefs.load())
         private set
     var selectedDate by mutableStateOf(LocalDate.now())
@@ -61,6 +69,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun refresh() {
         records = repo.getAll()
+        vaccines = repo.getAllVaccines()
         settings = prefs.load()
         now = System.currentTimeMillis()
         val meta = prefs.loadSyncMeta()
@@ -111,20 +120,79 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         requestSync()
     }
 
+    // ---------------------------------------------------------------- 疫苗接种记录
+
     /**
-     * 保存设置。只有提醒开关或间隔发生变化时才重新计算下一次提醒；
-     * 改昵称等操作不会打乱已经稍后提醒的时间。
+     * 保存一条疫苗记录（新增 / 编辑）。规划内同一剂次只保留一条有效记录：
+     * 若本机已有该剂次的预约或接种记录，新增时会更新它而不是再插一条重复记录。
+     * 删除一律走软删除（[deleteVaccine]），不会物理丢数据，并随同步传播。
+     */
+    fun saveVaccine(record: VaccineRecord) {
+        if (record.id == 0L) {
+            val existing = if (VaccineProgram.isProgramDoseKey(record.doseKey)) {
+                VaccineLogic.preferredRecord(vaccines, record.doseKey)
+                    ?: vaccines.firstOrNull { !it.deleted && it.doseKey == record.doseKey }
+            } else {
+                null
+            }
+            if (existing != null) {
+                repo.updateVaccine(record.copy(id = existing.id, uid = existing.uid))
+            } else {
+                val uid = record.uid.ifBlank { UUID.randomUUID().toString() }
+                val doseKey = record.doseKey.ifBlank {
+                    if (record.custom) "custom:$uid" else record.doseKey
+                }
+                repo.insertVaccine(record.copy(uid = uid, doseKey = doseKey))
+            }
+        } else {
+            repo.updateVaccine(record)
+        }
+        VaccineScheduler.refreshFromData(
+            getApplication(),
+            clearNotification = record.status == VaccineStatus.DONE
+        )
+        refresh()
+        requestSync()
+    }
+
+    fun deleteVaccine(id: Long) {
+        repo.deleteVaccine(id)
+        VaccineScheduler.refreshFromData(getApplication())
+        refresh()
+        requestSync()
+    }
+
+    /**
+     * 保存设置。只有提醒开关或间隔发生变化时才重新计算下一次喂奶提醒；
+     * 改昵称等操作不会打乱已经稍后提醒的时间。出生日期或疫苗提醒设置变化时重算疫苗提醒。
      */
     fun updateSettings(newSettings: AppSettings) {
         val old = settings
         val reminderChanged = newSettings.reminderEnabled != old.reminderEnabled ||
             newSettings.intervalMinutes != old.intervalMinutes
+        val vaccineChanged = newSettings.birthDate != old.birthDate ||
+            newSettings.vaccineReminderEnabled != old.vaccineReminderEnabled ||
+            newSettings.vaccineReminderDays != old.vaccineReminderDays
         prefs.save(newSettings)
         settings = newSettings
         if (reminderChanged) {
             ReminderScheduler.refreshFromData(getApplication())
             settings = prefs.load()
         }
+        if (vaccineChanged) {
+            VaccineScheduler.refreshFromData(getApplication())
+        }
+    }
+
+    fun setVaccineReminderEnabled(enabled: Boolean) =
+        updateSettings(settings.copy(vaccineReminderEnabled = enabled))
+
+    fun setVaccineReminderDays(days: Int) {
+        val clamped = days.coerceIn(
+            AppSettings.MIN_VACCINE_REMINDER_DAYS,
+            AppSettings.MAX_VACCINE_REMINDER_DAYS
+        )
+        updateSettings(settings.copy(vaccineReminderDays = clamped))
     }
 
     fun setReminderEnabled(enabled: Boolean) =
@@ -268,9 +336,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val meta = prefs.loadSyncMeta()
         settings = prefs.load()
         records = repo.getAll()
+        vaccines = repo.getAllVaccines()
         if (localChanged > 0) {
-            // 拉取到了其他设备的新记录：按最新数据重新安排喂奶提醒。
+            // 拉取到了其他设备的新记录：按最新数据重新安排喂奶提醒与疫苗提醒。
             ReminderScheduler.refreshFromData(getApplication())
+            VaccineScheduler.refreshFromData(getApplication())
             settings = prefs.load()
             now = System.currentTimeMillis()
             val today = LocalDate.now()

@@ -10,6 +10,10 @@ import com.babycare.app.data.SyncFormatException
 import com.babycare.app.data.SyncLocalStore
 import com.babycare.app.data.SyncMerge
 import com.babycare.app.data.SyncRecord
+import com.babycare.app.data.SyncSnapshot
+import com.babycare.app.data.VaccineMerge
+import com.babycare.app.data.VaccineRecord
+import com.babycare.app.data.VaccineStatus
 import com.babycare.app.sync.SyncEngine
 import com.babycare.app.sync.WebDavClient
 import org.junit.Assert.assertArrayEquals
@@ -20,6 +24,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.net.InetAddress
@@ -50,11 +55,45 @@ class SyncTest {
         deleted = deleted
     )
 
-    private class MemoryLocalStore(initial: List<SyncRecord> = emptyList()) : SyncLocalStore {
+    private fun vrec(
+        uid: String,
+        updatedAt: Long,
+        deleted: Boolean = false,
+        doseKey: String = "DTaP#1",
+        name: String = "百白破疫苗",
+        doseLabel: String = "第1剂",
+        dateEpochDay: Long = 20_500L,
+        status: VaccineStatus = VaccineStatus.DONE,
+        placed: String? = "社区门诊",
+        selfPaid: Boolean = false,
+        custom: Boolean = false
+    ) = VaccineRecord(
+        uid = uid,
+        doseKey = doseKey,
+        name = name,
+        doseLabel = doseLabel,
+        dateEpochDay = dateEpochDay,
+        status = status,
+        place = placed,
+        batchNo = null,
+        reaction = null,
+        note = null,
+        selfPaid = selfPaid,
+        custom = custom,
+        updatedAt = updatedAt,
+        deleted = deleted
+    )
+
+    private class MemoryLocalStore(
+        initial: List<SyncRecord> = emptyList(),
+        initialVaccines: List<VaccineRecord> = emptyList()
+    ) : SyncLocalStore {
         val rows = LinkedHashMap<String, SyncRecord>()
+        val vaccineRows = LinkedHashMap<String, VaccineRecord>()
 
         init {
             initial.forEach { rows[it.uid] = it }
+            initialVaccines.forEach { vaccineRows[it.uid] = it }
         }
 
         override fun loadAllForSync(): List<SyncRecord> = rows.values.toList()
@@ -70,6 +109,26 @@ class SyncTest {
                     val winner = SyncMerge.winner(old, r)
                     if (winner != old) {
                         rows[r.uid] = winner
+                        changed++
+                    }
+                }
+            }
+            return changed
+        }
+
+        override fun loadVaccinesForSync(): List<VaccineRecord> = vaccineRows.values.toList()
+
+        override fun applyMergedVaccinesForSync(vaccines: List<VaccineRecord>): Int {
+            var changed = 0
+            for (v in vaccines) {
+                val old = vaccineRows[v.uid]
+                if (old == null) {
+                    vaccineRows[v.uid] = v
+                    changed++
+                } else {
+                    val winner = VaccineMerge.winner(old, v)
+                    if (winner != old) {
+                        vaccineRows[v.uid] = winner
                         changed++
                     }
                 }
@@ -108,6 +167,8 @@ class SyncTest {
         }
 
         fun decoded(): List<SyncRecord> = SyncCodec.decode(String(content!!, Charsets.UTF_8))
+
+        fun decodedSnapshot(): SyncSnapshot = SyncCodec.decodeSnapshot(String(content!!, Charsets.UTF_8))
     }
 
     // ------------------------------------------------------------------ 合并规则
@@ -243,7 +304,17 @@ class SyncTest {
             "not json",
             "[]",
             "{}",
+            // 未来版本（v3）不支持，必须停止同步而不是覆盖
+            """{"schemaVersion":3,"records":[],"vaccines":[]}""",
+            // v2 缺少疫苗数组 / 格式不对
             """{"schemaVersion":2,"records":[]}""",
+            """{"schemaVersion":2,"records":[],"vaccines":{}}""",
+            """{"schemaVersion":2,"records":[],"vaccines":["oops"]}""",
+            """{"schemaVersion":2,"records":[],"vaccines":[{"uid":"v","doseKey":"DTaP#1","name":"百白破","doseLabel":"第1剂","dateEpochDay":1}]}""",
+            """{"schemaVersion":2,"records":[],"vaccines":[{"uid":"v","doseKey":"DTaP#1","name":"百白破","doseLabel":"第1剂","dateEpochDay":1,"status":"UNKNOWN"}]}""",
+            """{"schemaVersion":2,"records":[],"vaccines":[{"uid":"v","doseKey":"DTaP#1","name":"百白破","doseLabel":"第1剂","dateEpochDay":"today","status":"DONE"}]}""",
+            """{"schemaVersion":2,"records":[],"vaccines":[{"uid":"","doseKey":"DTaP#1","name":"百白破","doseLabel":"第1剂","dateEpochDay":1,"status":"DONE"}]}""",
+            """{"schemaVersion":2,"records":[],"vaccines":[{"uid":"v","doseKey":"DTaP#1","name":"百白破","doseLabel":"第1剂","dateEpochDay":1,"status":"DONE","selfPaid":"yes"}]}""",
             """{"schemaVersion":"1","records":[]}""",
             """{"schemaVersion":1}""",
             """{"schemaVersion":1,"records":{}}""",
@@ -264,6 +335,67 @@ class SyncTest {
                 // 预期
             }
         }
+    }
+
+    @Test
+    fun codec_v2RoundTripsVaccinesAndRecords() {
+        val records = listOf(rec("r1", 100))
+        val vaccines = listOf(
+            VaccineRecord(
+                uid = "v1", doseKey = "DTaP#1", name = "百白破疫苗", doseLabel = "第1剂",
+                dateEpochDay = 20_500L, status = VaccineStatus.DONE, place = "社区医院",
+                batchNo = "B202601", reaction = "无", note = "备注 \"引号\"\n换行 💉",
+                selfPaid = false, custom = false, updatedAt = 111L, deleted = false
+            ),
+            VaccineRecord(
+                uid = "v2", doseKey = "custom:v2", name = "13价肺炎球菌疫苗", doseLabel = "第2剂",
+                dateEpochDay = 20_520L, status = VaccineStatus.PLANNED, place = null,
+                batchNo = null, reaction = "", note = null,
+                selfPaid = true, custom = true, updatedAt = 222L, deleted = false
+            ),
+            vrec("v3", 333, deleted = true, placed = null)
+        )
+        val encoded = SyncCodec.encodeSnapshot(SyncSnapshot(records, vaccines), now = 999L)
+        val json = JSONObject(encoded)
+        assertEquals(2, json.getInt("schemaVersion"))
+        assertEquals(1, json.getJSONArray("records").length())
+        assertEquals(3, json.getJSONArray("vaccines").length())
+
+        val decoded = SyncCodec.decodeSnapshot(encoded)
+        assertEquals(2, decoded.schemaVersion)
+        assertEquals(records, decoded.records)
+        assertEquals(vaccines.sortedBy { it.uid }, decoded.vaccines)
+        // 兼容旧 API：encode/decode 仍然可用，encode 会写出 v2 结构
+        assertEquals(records, SyncCodec.decode(SyncCodec.encode(records)))
+    }
+
+    @Test
+    fun codec_v1PayloadIsReadWithEmptyVaccines() {
+        val v1 = """{"schemaVersion":1,"updatedAt":1,"records":[{"uid":"a","type":"FORMULA","startTime":1000,"amountMl":120,"updatedAt":100,"deleted":false}]}"""
+        val snap = SyncCodec.decodeSnapshot(v1)
+        assertEquals(1, snap.schemaVersion)
+        assertEquals(listOf("a"), snap.records.map { it.uid })
+        assertEquals(120, snap.records.single().amountMl)
+        assertTrue(snap.vaccines.isEmpty())
+        assertEquals(snap.records, SyncCodec.decode(v1))
+    }
+
+    @Test
+    fun vaccineMerge_newestWins_tombstoneWinsTie_andIsOrderIndependent() {
+        val a = vrec("v", 100, placed = "旧")
+        val b = vrec("v", 200, placed = "新")
+        assertEquals("新", VaccineMerge.merge(listOf(a), listOf(b)).single().place)
+        assertEquals("新", VaccineMerge.merge(listOf(b), listOf(a)).single().place)
+
+        val edit = vrec("t", 500, deleted = false)
+        val dead = vrec("t", 500, deleted = true)
+        assertTrue(VaccineMerge.merge(listOf(edit), listOf(dead)).single().deleted)
+        assertTrue(VaccineMerge.merge(listOf(dead), listOf(edit)).single().deleted)
+
+        val olderDead = vrec("x", 400, deleted = true)
+        val newerEdit = vrec("x", 500, deleted = false, placed = "重新编辑")
+        assertEquals("重新编辑", VaccineMerge.merge(listOf(newerEdit), listOf(olderDead)).single().place)
+        assertFalse(VaccineMerge.merge(listOf(olderDead), listOf(newerEdit)).single().deleted)
     }
 
     // ------------------------------------------------------------------ 同步引擎
@@ -543,6 +675,117 @@ class SyncTest {
         assertEquals(setOf("a", "b"), remote.decoded().map { it.uid }.toSet())
     }
 
+    @Test
+    fun engine_syncsVaccinesBothWays_withNewestWinsAndTombstones() {
+        val localStore = MemoryLocalStore(
+            initial = listOf(rec("r1", 100)),
+            initialVaccines = listOf(
+                vrec("v-shared", 500, placed = "本机新门诊"),
+                vrec("v-local-only", 100)
+            )
+        )
+        val remoteSnap = SyncSnapshot(
+            records = listOf(rec("r1", 100)),
+            vaccines = listOf(
+                vrec("v-shared", 300, placed = "云端旧门诊"),
+                vrec("v-remote-only", 400, doseKey = "HepB#1", name = "乙肝疫苗", doseLabel = "第1剂"),
+                vrec("v-remote-deleted", 400, deleted = true)
+            )
+        )
+        val remote = FakeRemote(content = SyncCodec.encodeSnapshot(remoteSnap).toByteArray(), etag = "e1")
+        val result = SyncEngine(localStore, remote) { 5_000L }.run()
+
+        assertTrue(result.uploaded)
+        // 本机新增了 remote-only 与 remote-deleted 两行；v-shared 本机更新，胜出
+        assertEquals(2, result.localChanged)
+        assertEquals(3, result.activeVaccineCount)
+        assertEquals(4, result.totalVaccineCount)
+
+        val mergedRemote = remote.decodedSnapshot()
+        assertEquals(2, mergedRemote.schemaVersion)
+        assertEquals(
+            setOf("v-shared", "v-local-only", "v-remote-only", "v-remote-deleted"),
+            mergedRemote.vaccines.map { it.uid }.toSet()
+        )
+        val shared = mergedRemote.vaccines.first { it.uid == "v-shared" }
+        assertEquals("本机新门诊", shared.place)
+        assertEquals(500L, shared.updatedAt)
+
+        // 本机记录一行不丢（含 tombstone），且 id/内容正确
+        assertEquals(setOf("r1"), localStore.rows.keys)
+        assertEquals(
+            setOf("v-shared", "v-local-only", "v-remote-only", "v-remote-deleted"),
+            localStore.vaccineRows.keys
+        )
+        assertTrue(localStore.vaccineRows.getValue("v-remote-deleted").deleted)
+        assertEquals("本机新门诊", localStore.vaccineRows.getValue("v-shared").place)
+        assertEquals("乙肝疫苗", localStore.vaccineRows.getValue("v-remote-only").name)
+    }
+
+    @Test
+    fun engine_secondSyncWithSameVaccines_isIdempotent() {
+        val localStore = MemoryLocalStore(
+            initial = listOf(rec("r1", 100)),
+            initialVaccines = listOf(vrec("v1", 100))
+        )
+        val remote = FakeRemote()
+        val engine = SyncEngine(localStore, remote) { 5_000L }
+
+        val first = engine.run()
+        val second = engine.run()
+
+        assertTrue(first.uploaded)
+        assertFalse(second.uploaded)
+        assertEquals(1, remote.uploadContents.size)
+        assertEquals(1, second.activeVaccineCount)
+        assertEquals(1, second.totalVaccineCount)
+        assertEquals(listOf("v1"), remote.decodedSnapshot().vaccines.map { it.uid })
+    }
+
+    @Test
+    fun engine_v1Remote_isUpgradedToV2WithLocalAndRemoteVaccines() {
+        val v1 = """{"schemaVersion":1,"updatedAt":1,"records":[{"uid":"a","type":"FORMULA","startTime":1000,"amountMl":120,"updatedAt":100,"deleted":false}]}"""
+        val localStore = MemoryLocalStore(initialVaccines = listOf(vrec("v1", 200)))
+        val remote = FakeRemote(content = v1.toByteArray(), etag = "e1")
+        val engine = SyncEngine(localStore, remote) { 5_000L }
+
+        val first = engine.run()
+        assertTrue(first.uploaded)
+        assertEquals(1, first.localChanged) // 拉取 v1 中的日常记录 a
+        val uploaded = remote.decodedSnapshot()
+        assertEquals(2, uploaded.schemaVersion)
+        assertEquals(listOf("a"), uploaded.records.map { it.uid })
+        assertEquals(listOf("v1"), uploaded.vaccines.map { it.uid })
+        assertEquals(setOf("a"), localStore.rows.keys)
+        assertEquals(setOf("v1"), localStore.vaccineRows.keys)
+
+        // 升级为 v2 后再次同步不再重复上传
+        val second = engine.run()
+        assertFalse(second.uploaded)
+        assertEquals(1, remote.uploadContents.size)
+    }
+
+    @Test
+    fun engine_remoteTombstoneForVaccine_softDeletesLocallyWithoutRemovingRow() {
+        val localStore = MemoryLocalStore(
+            initialVaccines = listOf(vrec("v1", 100, deleted = false))
+        )
+        val remote = FakeRemote(
+            content = SyncCodec.encodeSnapshot(
+                SyncSnapshot(vaccines = listOf(vrec("v1", 300, deleted = true)))
+            ).toByteArray(),
+            etag = "e1"
+        )
+        val result = SyncEngine(localStore, remote) { 5_000L }.run()
+
+        assertFalse(result.uploaded)
+        assertEquals(0, result.activeVaccineCount)
+        assertEquals(1, result.totalVaccineCount)
+        assertEquals(1, localStore.vaccineRows.size)
+        assertTrue(localStore.vaccineRows.getValue("v1").deleted)
+        assertEquals(300L, localStore.vaccineRows.getValue("v1").updatedAt)
+    }
+
     // ------------------------------------------------------------------ WebDAV 客户端
 
     /** 极简本地 HTTP/1.1 测试服务器（避免依赖 JDK 内置 HttpServer 模块）。 */
@@ -601,11 +844,13 @@ class SyncTest {
                 401 -> "Unauthorized"
                 403 -> "Forbidden"
                 404 -> "Not Found"
+                405 -> "Method Not Allowed"
                 409 -> "Conflict"
                 412 -> "Precondition Failed"
                 423 -> "Locked"
                 429 -> "Too Many Requests"
                 500 -> "Internal Server Error"
+                501 -> "Not Implemented"
                 503 -> "Service Unavailable"
                 507 -> "Insufficient Storage"
                 else -> "Status"
@@ -682,8 +927,9 @@ class SyncTest {
                 .encodeToString("me@example.com:app-password".toByteArray(Charsets.UTF_8))
             assertEquals(expectedAuth, seenAuth)
             assertEquals("GET", seenMethod)
-            assertEquals("/dav/babycare-sync.json", seenPath)
-            assertTrue(client.fileUrl.endsWith("/dav/babycare-sync.json"))
+            assertEquals("/dav/babycare/babycare-sync.json", seenPath)
+            assertTrue(client.fileUrl.endsWith("/dav/babycare/babycare-sync.json"))
+            assertEquals("http://127.0.0.1:${java.net.URI(baseUrl).port}/dav/babycare/", client.folderUrl)
         }
     }
 
@@ -692,6 +938,163 @@ class SyncTest {
         withServer({ TestResponse(404) }) { baseUrl ->
             val client = WebDavClient(baseUrl, "u", "p")
             assertNull(client.fetch())
+        }
+    }
+
+    @Test
+    fun webDavClient_uploadCreatesFolderWithMkcol_andTreats405AsAlreadyExists() {
+        val mkcolPaths = ArrayList<String>()
+        val putPaths = ArrayList<String>()
+        withServer({ req ->
+            when (req.method) {
+                "MKCOL" -> {
+                    mkcolPaths.add(req.path)
+                    TestResponse(405)
+                }
+                "PUT" -> {
+                    putPaths.add(req.path)
+                    TestResponse(201, null, mapOf("ETag" to "\"v1\""))
+                }
+                else -> TestResponse(500)
+            }
+        }) { baseUrl ->
+            val client = WebDavClient(baseUrl, "u", "p")
+            assertEquals("\"v1\"", client.upload("a".bytes(), etag = null, ifMissing = true))
+            // 目录已就绪结果会缓存：第二次上传不再重复 MKCOL
+            assertEquals("\"v1\"", client.upload("b".bytes(), etag = "\"v1\"", ifMissing = false))
+            assertEquals(listOf("/dav/babycare/"), mkcolPaths)
+            assertEquals(listOf("/dav/babycare/babycare-sync.json", "/dav/babycare/babycare-sync.json"), putPaths)
+        }
+    }
+
+    @Test
+    fun webDavClient_mkcol2xxMarksFolderReady() {
+        val methods = ArrayList<String>()
+        withServer({ req ->
+            methods.add("${req.method} ${req.path}")
+            when (req.method) {
+                "MKCOL" -> TestResponse(201)
+                "PUT" -> TestResponse(201, null, mapOf("ETag" to "\"v1\""))
+                else -> TestResponse(500)
+            }
+        }) { baseUrl ->
+            val client = WebDavClient(baseUrl, "u", "p")
+            client.upload("a".bytes(), etag = null, ifMissing = true)
+            assertEquals(
+                listOf("MKCOL /dav/babycare/", "PUT /dav/babycare/babycare-sync.json"),
+                methods
+            )
+        }
+    }
+
+    @Test
+    fun webDavClient_put404_recreatesFolderAndRetriesOnce() {
+        var mkcolCount = 0
+        var putCount = 0
+        withServer({ req ->
+            when (req.method) {
+                "MKCOL" -> {
+                    mkcolCount++
+                    TestResponse(201)
+                }
+                "PUT" -> {
+                    putCount++
+                    if (putCount == 1) {
+                        TestResponse(404, "<d:error><s:message>not found</s:message></d:error>".bytes())
+                    } else {
+                        TestResponse(201, null, mapOf("ETag" to "\"v2\""))
+                    }
+                }
+                else -> TestResponse(500)
+            }
+        }) { baseUrl ->
+            val client = WebDavClient(baseUrl, "u", "p")
+            val etag = client.upload("a".bytes(), etag = null, ifMissing = true)
+            assertEquals("\"v2\"", etag)
+            assertEquals(2, mkcolCount)
+            assertEquals(2, putCount)
+        }
+    }
+
+    @Test
+    fun webDavClient_persistent404_isReportedAsFriendlyDirectoryError() {
+        var mkcolCount = 0
+        var putCount = 0
+        withServer({ req ->
+            when (req.method) {
+                "MKCOL" -> {
+                    mkcolCount++
+                    TestResponse(201)
+                }
+                "PUT" -> {
+                    putCount++
+                    TestResponse(
+                        404,
+                        "<?xml version=\"1.0\"?><d:error xmlns:d=\"DAV:\" xmlns:s=\"http://sabredav.org/ns\"><s:exception>Sabre\\DAV\\Exception\\NotFound</s:exception><s:message>File with name babycare-sync.json could not be located</s:message></d:error>".bytes()
+                    )
+                }
+                else -> TestResponse(500)
+            }
+        }) { baseUrl ->
+            val client = WebDavClient(baseUrl, "u", "p")
+            try {
+                client.upload("a".bytes(), etag = null, ifMissing = true)
+                fail("目录不存在且重试仍 404 时应失败")
+            } catch (e: SyncException) {
+                assertEquals(SyncErrorKind.SERVER, e.kind)
+                assertTrue(e.retryable)
+                assertTrue(e.userMessage.contains("HTTP 404"))
+                assertTrue(e.userMessage.contains("目录"))
+                assertFalse(e.userMessage.contains("<?xml"))
+                assertFalse(e.userMessage.contains("<d:error"))
+                assertFalse(e.userMessage.contains("s:exception"))
+            }
+            assertEquals(2, mkcolCount)
+            assertEquals(2, putCount)
+        }
+    }
+
+    @Test
+    fun webDavClient_xmlErrorBody_isParsedIntoReadableMessage() {
+        val xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
+            "<d:error xmlns:d=\"DAV:\" xmlns:s=\"http://sabredav.org/ns\">" +
+            "<s:exception>Sabre\\DAV\\Exception\\BadRequest</s:exception>" +
+            "<s:message>Invalid &lt;sync&gt; request &amp; retry later</s:message>" +
+            "</d:error>"
+        withServer({ TestResponse(400, xml.bytes()) }) { baseUrl ->
+            val client = WebDavClient(baseUrl, "u", "p")
+            try {
+                client.fetch()
+                fail("HTTP 400 应抛出异常")
+            } catch (e: SyncException) {
+                assertEquals(SyncErrorKind.SERVER, e.kind)
+                assertTrue(e.userMessage.contains("HTTP 400"))
+                assertTrue(e.userMessage.contains("Invalid <sync> request & retry later"))
+                assertFalse(e.userMessage.contains("<d:error"))
+                assertFalse(e.userMessage.contains("<?xml"))
+            }
+        }
+    }
+
+    @Test
+    fun webDavClient_mkcol401_isAuthFailureWithoutLeakingXml() {
+        withServer({ req ->
+            if (req.method == "MKCOL") {
+                TestResponse(401, "<d:error><s:message>Invalid credentials</s:message></d:error>".bytes())
+            } else {
+                TestResponse(201)
+            }
+        }) { baseUrl ->
+            val client = WebDavClient(baseUrl, "u", "p")
+            try {
+                client.upload("a".bytes(), etag = null, ifMissing = true)
+                fail("MKCOL 401 应抛出认证错误")
+            } catch (e: SyncException) {
+                assertEquals(SyncErrorKind.AUTH, e.kind)
+                assertFalse(e.retryable)
+                assertTrue(e.userMessage.contains("HTTP 401"))
+                assertFalse(e.userMessage.contains("<"))
+            }
         }
     }
 
@@ -756,12 +1159,16 @@ class SyncTest {
     fun webDavClient_fallsBackToUnconditionalPutWhenConditionalHeaderRejected() {
         val requests = ArrayList<String>()
         withServer({ req ->
-            val ifMatch = req.headers["if-match"]
-            requests.add("${req.method}:${ifMatch ?: "-"}:${String(req.body, Charsets.UTF_8)}")
-            if (ifMatch != null) {
-                TestResponse(400, "bad conditional header".bytes())
+            if (req.method == "MKCOL") {
+                TestResponse(201)
             } else {
-                TestResponse(201, null, mapOf("ETag" to "\"fallback\""))
+                val ifMatch = req.headers["if-match"]
+                requests.add("${req.method}:${ifMatch ?: "-"}:${String(req.body, Charsets.UTF_8)}")
+                if (ifMatch != null) {
+                    TestResponse(400, "bad conditional header".bytes())
+                } else {
+                    TestResponse(201, null, mapOf("ETag" to "\"fallback\""))
+                }
             }
         }) { baseUrl ->
             val client = WebDavClient(baseUrl, "u", "p")

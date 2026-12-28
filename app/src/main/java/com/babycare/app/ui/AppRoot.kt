@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.os.Build
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
@@ -73,11 +74,14 @@ private fun hasNotificationPermission(context: Context): Boolean {
 fun AppRoot(
     vm: MainViewModel,
     openAddRequested: Boolean,
-    onOpenAddHandled: () -> Unit
+    onOpenAddHandled: () -> Unit,
+    openVaccinesRequested: Boolean = false,
+    onOpenVaccinesHandled: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     var tab by rememberSaveable { mutableStateOf(AppTab.TODAY) }
+    var showVaccines by rememberSaveable { mutableStateOf(false) }
     var sheetType by remember { mutableStateOf<RecordType?>(null) }
     var editingRecord by remember { mutableStateOf<Record?>(null) }
     var notificationGranted by remember { mutableStateOf(hasNotificationPermission(context)) }
@@ -160,6 +164,19 @@ fun AppRoot(
         }
     }
 
+    // 点击疫苗提醒通知：跳到日程 Tab 并直接打开疫苗页
+    LaunchedEffect(openVaccinesRequested) {
+        if (openVaccinesRequested) {
+            tab = AppTab.SCHEDULE
+            showVaccines = true
+            onOpenVaccinesHandled()
+        }
+    }
+
+    BackHandler(enabled = showVaccines) {
+        showVaccines = false
+    }
+
     fun openAdd(type: RecordType) {
         editingRecord = null
         sheetType = type
@@ -185,7 +202,10 @@ fun AppRoot(
                     AppTab.entries.forEach { item ->
                         NavigationBarItem(
                             selected = tab == item,
-                            onClick = { tab = item },
+                            onClick = {
+                                tab = item
+                                showVaccines = false
+                            },
                             icon = { Icon(imageVector = item.icon, contentDescription = item.label) },
                             label = {
                                 Text(
@@ -208,7 +228,7 @@ fun AppRoot(
             }
         },
         floatingActionButton = {
-            if (tab == AppTab.TODAY || tab == AppTab.SCHEDULE) {
+            if (!showVaccines && (tab == AppTab.TODAY || tab == AppTab.SCHEDULE)) {
                 FloatingActionButton(
                     onClick = { openAdd(RecordType.BOTTLE_BREAST) },
                     containerColor = AppColors.Rose,
@@ -225,7 +245,26 @@ fun AppRoot(
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            when (tab) {
+            if (showVaccines) {
+                VaccineScreen(
+                    vaccines = vm.vaccines,
+                    settings = vm.settings,
+                    now = vm.now,
+                    onBack = { showVaccines = false },
+                    onOpenSettings = {
+                        showVaccines = false
+                        tab = AppTab.SETTINGS
+                    },
+                    onSave = { record ->
+                        vm.saveVaccine(record)
+                        Toast.makeText(context, "已保存疫苗记录", Toast.LENGTH_SHORT).show()
+                    },
+                    onDelete = { id ->
+                        vm.deleteVaccine(id)
+                        Toast.makeText(context, "已删除疫苗记录", Toast.LENGTH_SHORT).show()
+                    }
+                )
+            } else when (tab) {
                 AppTab.TODAY -> TodayScreen(
                     records = vm.records,
                     settings = vm.settings,
@@ -252,6 +291,7 @@ fun AppRoot(
 
                 AppTab.SCHEDULE -> ScheduleScreen(
                     records = vm.records,
+                    vaccines = vm.vaccines,
                     settings = vm.settings,
                     selectedDate = vm.selectedDate,
                     now = vm.now,
@@ -263,12 +303,14 @@ fun AppRoot(
                         if (enabled) requestNotificationPermission()
                     },
                     onSetInterval = { minutes -> vm.setIntervalMinutes(minutes) },
+                    onOpenVaccines = { showVaccines = true },
                     onOpenSettings = { tab = AppTab.SETTINGS }
                 )
 
                 AppTab.SETTINGS -> SettingsScreen(
                     settings = vm.settings,
                     recordsCount = vm.records.size,
+                    vaccinesCount = vm.vaccines.count { !it.deleted },
                     notificationGranted = notificationGranted,
                     onUpdateName = { vm.setBabyName(it) },
                     onUpdateBirthDate = { vm.setBirthDate(it) },
@@ -278,6 +320,11 @@ fun AppRoot(
                         if (enabled) requestNotificationPermission()
                     },
                     onSetInterval = { minutes -> vm.setIntervalMinutes(minutes) },
+                    onSetVaccineReminderEnabled = { enabled ->
+                        vm.setVaccineReminderEnabled(enabled)
+                        if (enabled) requestNotificationPermission()
+                    },
+                    onSetVaccineReminderDays = { days -> vm.setVaccineReminderDays(days) },
                     onRequestNotificationPermission = requestNotificationPermission,
                     onSendTestNotification = { vm.sendTestNotification() },
                     onClearAll = { vm.clearAllRecords() },

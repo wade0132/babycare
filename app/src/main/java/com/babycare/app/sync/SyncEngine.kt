@@ -8,21 +8,29 @@ import com.babycare.app.data.SyncException
 import com.babycare.app.data.SyncFormatException
 import com.babycare.app.data.SyncLocalStore
 import com.babycare.app.data.SyncMerge
+import com.babycare.app.data.SYNC_SCHEMA_VERSION
 import com.babycare.app.data.SyncRecord
+import com.babycare.app.data.SyncSnapshot
+import com.babycare.app.data.VaccineMerge
+import com.babycare.app.data.VaccineRecord
 
 data class SyncRunResult(
-    /** 本机被插入/更新的行数（含 tombstone）。 */
+    /** 本机被插入/更新的行数（含 tombstone，日常记录 + 疫苗记录）。 */
     val localChanged: Int,
     /** 本次是否向云端上传了合并后的文件。 */
     val uploaded: Boolean,
-    /** 合并后仍然有效的记录数（不含 tombstone）。 */
+    /** 合并后仍然有效的日常记录数（不含 tombstone）。 */
     val activeRecordCount: Int,
     /** 本次开始/结束时云端是否已有同步文件。 */
     val remoteExisted: Boolean,
     /** 实际进行了几次上传尝试（含冲突重试）。 */
     val uploadAttempts: Int,
-    /** 合并后同步文件中的记录总数（含 tombstone）。 */
-    val totalRecordCount: Int
+    /** 合并后同步文件中的日常记录总数（含 tombstone）。 */
+    val totalRecordCount: Int,
+    /** 合并后仍然有效的疫苗记录数（不含 tombstone）。 */
+    val activeVaccineCount: Int = 0,
+    /** 合并后同步文件中的疫苗记录总数（含 tombstone）。 */
+    val totalVaccineCount: Int = 0
 )
 
 /**
@@ -51,14 +59,21 @@ class SyncEngine(
         val maxAttempts = maxConflictRetries + 1
         for (attempt in 1..maxAttempts) {
             val remoteFile = remote.fetch()
-            val remoteRecords = if (remoteFile == null) emptyList() else decode(remoteFile)
+            val remoteSnapshot = if (remoteFile == null) SyncSnapshot() else decode(remoteFile)
             val localRecords = local.loadAllForSync()
-            val merged = SyncMerge.merge(localRecords, remoteRecords)
+            val localVaccines = local.loadVaccinesForSync()
+            val merged = SyncMerge.merge(localRecords, remoteSnapshot.records)
+            val mergedVaccines = VaccineMerge.merge(localVaccines, remoteSnapshot.vaccines)
 
             localChangedTotal += local.applyMergedForSync(merged)
+            localChangedTotal += local.applyMergedVaccinesForSync(mergedVaccines)
 
-            val remoteSorted = remoteRecords.sortedBy { it.uid }
-            val needUpload = remoteFile == null || remoteSorted != merged
+            val remoteSorted = remoteSnapshot.records.sortedBy { it.uid }
+            val remoteVaccinesSorted = remoteSnapshot.vaccines.sortedBy { it.uid }
+            val needUpload = remoteFile == null ||
+                remoteSnapshot.schemaVersion < SYNC_SCHEMA_VERSION ||
+                remoteSorted != merged ||
+                remoteVaccinesSorted != mergedVaccines
             if (!needUpload) {
                 return SyncRunResult(
                     localChanged = localChangedTotal,
@@ -66,11 +81,16 @@ class SyncEngine(
                     activeRecordCount = merged.count { !it.deleted },
                     remoteExisted = true,
                     uploadAttempts = attempt - 1,
-                    totalRecordCount = merged.size
+                    totalRecordCount = merged.size,
+                    activeVaccineCount = mergedVaccines.count { !it.deleted },
+                    totalVaccineCount = mergedVaccines.size
                 )
             }
 
-            val payload = SyncCodec.encode(merged, now()).toByteArray(Charsets.UTF_8)
+            val payload = SyncCodec.encodeSnapshot(
+                SyncSnapshot(records = merged, vaccines = mergedVaccines),
+                now()
+            ).toByteArray(Charsets.UTF_8)
             try {
                 remote.upload(payload, remoteFile?.etag, ifMissing = remoteFile == null)
                 return SyncRunResult(
@@ -79,7 +99,9 @@ class SyncEngine(
                     activeRecordCount = merged.count { !it.deleted },
                     remoteExisted = remoteFile != null,
                     uploadAttempts = attempt,
-                    totalRecordCount = merged.size
+                    totalRecordCount = merged.size,
+                    activeVaccineCount = mergedVaccines.count { !it.deleted },
+                    totalVaccineCount = mergedVaccines.size
                 )
             } catch (e: SyncException) {
                 if (e.kind == SyncErrorKind.CONFLICT && e.retryable && attempt <= maxConflictRetries) {
@@ -97,10 +119,10 @@ class SyncEngine(
         )
     }
 
-    private fun decode(file: RemoteFile): List<SyncRecord> {
+    private fun decode(file: RemoteFile): SyncSnapshot {
         val text = String(file.content, Charsets.UTF_8).removePrefix("\uFEFF")
         return try {
-            SyncCodec.decode(text)
+            SyncCodec.decodeSnapshot(text)
         } catch (e: SyncFormatException) {
             throw SyncException(
                 SyncErrorKind.FORMAT,

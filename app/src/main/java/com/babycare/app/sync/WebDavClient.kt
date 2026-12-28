@@ -4,20 +4,30 @@ import com.babycare.app.data.RemoteFile
 import com.babycare.app.data.RemoteStore
 import com.babycare.app.data.SyncErrorKind
 import com.babycare.app.data.SyncException
+import java.io.BufferedInputStream
 import java.io.IOException
 import java.net.ConnectException
 import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.net.SocketTimeoutException
+import java.net.URI
 import java.net.URL
 import java.net.UnknownHostException
 import java.util.Base64
+import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLException
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 
 /**
  * 坚果云 WebDAV 客户端（仅使用标准 HttpURLConnection，无第三方依赖）。
  *
- * 同步文件固定为 `{baseUrl}/babycare-sync.json`，例如：
- * `https://dav.jianguoyun.com/dav/babycare-sync.json`。
+ * 同步文件固定为 `{baseUrl}/babycare/babycare-sync.json`，例如：
+ * `https://dav.jianguoyun.com/dav/babycare/babycare-sync.json`。
+ *
+ * 坚果云不允许在 WebDAV 根目录直接新建文件（PUT 到根目录会返回 404），所以同步文件放在
+ * `babycare` 子目录里；首次上传前用 `MKCOL` 自动创建该目录（已存在时服务器返回 405，视为成功）。
  *
  * - 认证：HTTP Basic，用户名为坚果云账号，密码为坚果云「应用密码」。
  * - 读取：GET；404 视为「云端还没有同步文件」。
@@ -35,7 +45,11 @@ class WebDavClient(
     private val authHeader: String = "Basic " + Base64.getEncoder()
         .encodeToString("$username:$password".toByteArray(Charsets.UTF_8))
 
-    val fileUrl: String = baseUrl.trimEnd('/') + "/" + REMOTE_FILE_NAME
+    val folderUrl: String = baseUrl.trimEnd('/') + "/" + REMOTE_FOLDER + "/"
+    val fileUrl: String = folderUrl + REMOTE_FILE_NAME
+
+    @Volatile
+    private var folderEnsured: Boolean = false
 
     override fun fetch(): RemoteFile? {
         val conn = open("GET")
@@ -65,19 +79,127 @@ class WebDavClient(
         val strongEtag = etag?.takeUnless { it.trim().startsWith("W/", ignoreCase = true) }
         val conditional = strongEtag != null || (ifMissing && etag == null)
         return try {
-            putOnce(content, strongEtag, conditional)
+            uploadWithFolderRetry(content, strongEtag, conditional)
         } catch (e: ConditionalNotSupported) {
             // 个别 WebDAV 实现不支持 If-Match / If-None-Match，退回无条件的 PUT。
             try {
-                putOnce(content, null, conditional = false)
+                uploadWithFolderRetry(content, null, conditional = false)
             } catch (e2: ConditionalNotSupported) {
                 throw SyncException(SyncErrorKind.SERVER, "坚果云拒绝了上传请求（HTTP ${e2.code}）", false, e2)
             }
         }
     }
 
+    private fun uploadWithFolderRetry(content: ByteArray, etag: String?, conditional: Boolean): String? {
+        ensureFolder()
+        return try {
+            putOnce(content, etag, conditional)
+        } catch (e: FolderMissing) {
+            // 目录可能在本次会话期间被删除，重新 MKCOL 后再试一次。
+            folderEnsured = false
+            ensureFolder()
+            try {
+                putOnce(content, etag, conditional)
+            } catch (e2: FolderMissing) {
+                throw mapHttpError(404, "")
+            }
+        }
+    }
+
+    /**
+     * 确保同步目录存在。坚果云在根目录直接 PUT 会返回 404，需要先 MKCOL 子目录；
+     * 已存在时 MKCOL 返回 405（Method Not Allowed），同样视为目录已就绪。
+     * 其他非认证错误（例如个别服务商不支持 MKCOL）不直接失败，继续尝试 PUT 以暴露真实错误。
+     */
+    private fun ensureFolder() {
+        if (folderEnsured) return
+        val code = mkcol(folderUrl)
+        when {
+            code in 200..299 || code == 405 -> folderEnsured = true
+            code == 401 -> throw mapHttpError(code, "")
+            else -> folderEnsured = false
+        }
+    }
+
+    /**
+     * 发送 MKCOL 请求并返回 HTTP 状态码。
+     *
+     * 这里不用 HttpURLConnection：桌面 JDK 的 setRequestMethod 只允许标准方法，会对 MKCOL 抛
+     * ProtocolException（Android 真机虽然支持，但单元测试无法运行）。直接用 Socket / SSLSocket
+     * 发送一个最简单的 HTTP/1.1 请求，既能在 Android 上工作，也能在 JVM 单元测试中覆盖。
+     */
+    private fun mkcol(url: String): Int {
+        val uri = URI(url)
+        val https = uri.scheme.equals("https", ignoreCase = true)
+        val host = uri.host ?: throw SyncException(SyncErrorKind.CONFIG, "同步地址格式不正确：$url", false)
+        val port = if (uri.port != -1) uri.port else if (https) 443 else 80
+        val path = uri.rawPath.takeUnless { it.isNullOrEmpty() } ?: "/"
+        val socket: Socket = try {
+            val plain = Socket()
+            plain.connect(InetSocketAddress(host, port), connectTimeoutMs)
+            plain.soTimeout = readTimeoutMs
+            if (https) {
+                val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
+                val ssl = factory.createSocket(plain, host, port, true) as SSLSocket
+                val params = ssl.sslParameters
+                params.endpointIdentificationAlgorithm = "HTTPS"
+                try {
+                    params.serverNames = listOf(SNIHostName(host))
+                } catch (_: IllegalArgumentException) {
+                    // IP 地址或其他不能作为 SNI 的主机名：跳过 SNI。
+                }
+                ssl.sslParameters = params
+                ssl.startHandshake()
+                ssl
+            } else {
+                plain
+            }
+        } catch (e: IOException) {
+            throw networkError(e)
+        }
+        return socket.use { s ->
+            try {
+                val hostHeader = if ((https && port == 443) || (!https && port == 80)) host else "$host:$port"
+                val request = buildString {
+                    append("MKCOL ").append(path).append(" HTTP/1.1\r\n")
+                    append("Host: ").append(hostHeader).append("\r\n")
+                    append("Authorization: ").append(authHeader).append("\r\n")
+                    append("User-Agent: ").append(USER_AGENT).append("\r\n")
+                    append("Accept: */*\r\n")
+                    append("Content-Length: 0\r\n")
+                    append("Connection: close\r\n\r\n")
+                }
+                s.getOutputStream().apply {
+                    write(request.toByteArray(Charsets.ISO_8859_1))
+                    flush()
+                }
+                val input = BufferedInputStream(s.getInputStream())
+                val statusLine = readAsciiLine(input)
+                    ?: throw IOException("服务器没有返回 MKCOL 状态行")
+                val code = statusLine.trim().split(Regex("\\s+")).getOrNull(1)?.toIntOrNull()
+                    ?: throw IOException("无法解析 MKCOL 响应：$statusLine")
+                code
+            } catch (e: IOException) {
+                throw networkError(e)
+            }
+        }
+    }
+
+    private fun readAsciiLine(input: BufferedInputStream): String? {
+        val buf = java.io.ByteArrayOutputStream()
+        while (true) {
+            val c = input.read()
+            if (c < 0) return if (buf.size() == 0) null else buf.toString("ISO-8859-1")
+            if (c == '\n'.code) {
+                val line = buf.toString("ISO-8859-1")
+                return if (line.endsWith("\r")) line.dropLast(1) else line
+            }
+            buf.write(c)
+        }
+    }
+
     private fun putOnce(content: ByteArray, etag: String?, conditional: Boolean): String? {
-        val conn = open("PUT")
+        val conn = openUrl(fileUrl, "PUT")
         try {
             conn.doOutput = true
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
@@ -99,8 +221,13 @@ class WebDavClient(
             if (conditional && (code == 400 || code == 501)) {
                 throw ConditionalNotSupported(code)
             }
+            if (code == HTTP_NOT_FOUND) {
+                throw FolderMissing(detail)
+            }
             throw mapHttpError(code, detail)
         } catch (e: ConditionalNotSupported) {
+            throw e
+        } catch (e: FolderMissing) {
             throw e
         } catch (e: SyncException) {
             throw e
@@ -111,8 +238,8 @@ class WebDavClient(
         }
     }
 
-    private fun open(method: String): HttpURLConnection =
-        (URL(fileUrl).openConnection() as HttpURLConnection).apply {
+    private fun openUrl(url: String, method: String): HttpURLConnection =
+        (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = method
             connectTimeout = connectTimeoutMs
             readTimeout = readTimeoutMs
@@ -123,15 +250,36 @@ class WebDavClient(
             setRequestProperty("Cache-Control", "no-cache")
         }
 
+    private fun open(method: String): HttpURLConnection = openUrl(fileUrl, method)
+
     private fun readErrorDetail(conn: HttpURLConnection): String {
         return try {
             val stream = conn.errorStream ?: return ""
-            val text = stream.use { it.readBytes().toString(Charsets.UTF_8) }
-            text.replace(Regex("\\s+"), " ").trim().take(120)
+            val raw = stream.use { it.readBytes().toString(Charsets.UTF_8) }
+            val text = raw.replace(Regex("\\s+"), " ").trim()
+            if (text.startsWith("<")) {
+                // 坚果云错误页是 XML（<d:error><s:exception>…</s:exception><s:message>…</s:message>），
+                // 提取可读字段，避免把整段 XML 直接显示给用户。
+                val message = Regex("<(?:[a-zA-Z0-9]+:)?message[^>]*>(.*?)</", RegexOption.IGNORE_CASE)
+                    .find(text)?.groupValues?.getOrNull(1)
+                    ?: Regex("<(?:[a-zA-Z0-9]+:)?exception[^>]*>(.*?)</", RegexOption.IGNORE_CASE)
+                        .find(text)?.groupValues?.getOrNull(1)
+                    ?: ""
+                unescapeXml(message).trim().take(80)
+            } else {
+                text.take(120)
+            }
         } catch (_: Exception) {
             ""
         }
     }
+
+    private fun unescapeXml(text: String): String = text
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
 
     private fun drainError(conn: HttpURLConnection) {
         try {
@@ -154,6 +302,12 @@ class WebDavClient(
                 SyncErrorKind.AUTH,
                 "坚果云拒绝访问（HTTP 403），请检查账号、应用密码以及 WebDAV 权限",
                 false
+            )
+
+            404 -> SyncException(
+                SyncErrorKind.SERVER,
+                "坚果云上找不到同步目录（HTTP 404），自动创建目录未成功；请确认坚果云 WebDAV 可用后重试，本机记录不会丢失",
+                true
             )
 
             408 -> SyncException(SyncErrorKind.NETWORK, "请求坚果云超时（HTTP 408），稍后会自动重试", true)
@@ -223,8 +377,12 @@ class WebDavClient(
     /** 服务器不支持条件请求时使用的内部控制信号。 */
     private class ConditionalNotSupported(val code: Int) : Exception()
 
+    /** PUT 返回 404（目标目录不存在）时使用的内部控制信号。 */
+    private class FolderMissing(val detail: String) : Exception()
+
     companion object {
         const val DEFAULT_BASE_URL = "https://dav.jianguoyun.com/dav/"
+        const val REMOTE_FOLDER = "babycare"
         const val REMOTE_FILE_NAME = "babycare-sync.json"
         private const val USER_AGENT = "BabyCare-Android-WebDAV/1.0"
         private const val HTTP_NOT_FOUND = 404
