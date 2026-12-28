@@ -431,3 +431,20 @@ class SyncException(
     val retryable: Boolean = false,
     cause: Throwable? = null
 ) : Exception(userMessage, cause)
+
+/**
+ * 「清除本地/云端记录」的二次确认密码规则：恰好 4 位数字，默认 `0000`，可自行修改。
+ * 仅用于防止误操作，不是账号凭据，也不参与同步。保存在本机 SharedPreferences 中。
+ */
+object CloudClearPasswordPolicy {
+    const val DEFAULT = "0000"
+    private val DIGITS_4 = Regex("^\\d{4}$")
+
+    fun isValid(password: String): Boolean = DIGITS_4.matches(password)
+
+    /** 已保存的密码非法或缺失时回退到默认值 `0000`。 */
+    fun effective(saved: String?): String = if (saved != null && isValid(saved)) saved else DEFAULT
+
+    /** 校验用户输入的确认密码是否与已保存的密码一致。 */
+    fun matches(saved: String?, input: String): Boolean = effective(saved) == input
+}

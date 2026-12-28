@@ -24,6 +24,8 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -61,8 +63,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.babycare.app.data.AppSettings
 import com.babycare.app.data.VaccineDoseStatus
+import com.babycare.app.data.VaccineFilter
 import com.babycare.app.data.VaccineLogic
 import com.babycare.app.data.VaccineProgram
+import com.babycare.app.data.VaccineQuery
 import com.babycare.app.data.VaccineRecord
 import com.babycare.app.data.VaccineReminderLogic
 import com.babycare.app.data.VaccineSchedule
@@ -83,13 +87,6 @@ private data class VaccineDraft(
     val selfPaid: Boolean = false,
     val hint: String = ""
 )
-
-private enum class VaccineFilter(val label: String) {
-    ALL("全部"),
-    PENDING("待接种"),
-    DONE("已接种"),
-    OPTIONAL("可选程序")
-}
 
 private fun vaccineStatusTone(status: VaccineDoseStatus): Tone = when (status) {
     VaccineDoseStatus.DONE -> Tone(AppColors.MintBg, AppColors.MintText, AppColors.MintAccent)
@@ -172,6 +169,7 @@ fun VaccineScreen(
     }
 
     var filter by rememberSaveable { mutableStateOf(VaccineFilter.ALL) }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
     var showOptional by rememberSaveable { mutableStateOf(false) }
     var draft by remember { mutableStateOf<VaccineDraft?>(null) }
 
@@ -420,17 +418,63 @@ fun VaccineScreen(
             }
         }
 
-        // 筛选
+        // 搜索疫苗名称
+        OutlinedTextField(
+            value = searchQuery,
+            onValueChange = { searchQuery = it },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+            placeholder = { Text("搜索疫苗名称，如 乙肝、百白破、HPV") },
+            leadingIcon = {
+                Icon(
+                    imageVector = Icons.Rounded.Search,
+                    contentDescription = null,
+                    tint = AppColors.TextHint
+                )
+            },
+            trailingIcon = if (searchQuery.isNotEmpty()) {
+                {
+                    IconButton(onClick = { searchQuery = "" }) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "清除搜索",
+                            tint = AppColors.TextSecondary
+                        )
+                    }
+                }
+            } else {
+                null
+            },
+            shape = RoundedCornerShape(16.dp),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = AppColors.Rose,
+                unfocusedBorderColor = AppColors.CardBorder,
+                focusedLabelColor = AppColors.Rose,
+                cursorColor = AppColors.Rose,
+                focusedContainerColor = Color.White,
+                unfocusedContainerColor = Color.White
+            ),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text)
+        )
+
+        // 状态筛选（与名称搜索组合生效）
+        val query = searchQuery.trim()
+        val searching = query.isNotEmpty()
+        val matchedMain = schedule.items.filter { VaccineQuery.matchesName(it, query) }
+        val matchedOptional = schedule.optionalItems.filter { VaccineQuery.matchesName(it, query) }
+        val matchedPending = matchedMain.count { it.isPending }
+        val matchedDone = matchedMain.count { it.isDone }
+        val counts = mapOf(
+            VaccineFilter.ALL to matchedMain.size + matchedOptional.size,
+            VaccineFilter.PENDING to matchedPending,
+            VaccineFilter.NOT_DONE to matchedPending + matchedOptional.size,
+            VaccineFilter.DONE to matchedDone,
+            VaccineFilter.OPTIONAL to matchedOptional.size
+        )
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
-            val counts = mapOf(
-                VaccineFilter.ALL to schedule.items.size,
-                VaccineFilter.PENDING to pendingCount,
-                VaccineFilter.DONE to schedule.done.size,
-                VaccineFilter.OPTIONAL to schedule.optionalItems.size
-            )
             VaccineFilter.entries.forEach { f ->
                 FilterChip(
                     selected = filter == f,
@@ -447,90 +491,125 @@ fun VaccineScreen(
             }
         }
 
+        val mainFiltered = VaccineQuery.filterMain(schedule.items, filter, query)
+        val optionalFiltered = VaccineQuery.filterOptional(schedule.optionalItems, filter, query)
+        val optionalAllowed = filter == VaccineFilter.ALL ||
+            filter == VaccineFilter.NOT_DONE ||
+            filter == VaccineFilter.OPTIONAL
+        val showOptionalCard = optionalAllowed && optionalFiltered.isNotEmpty()
+
+        if (searching) {
+            val total = mainFiltered.size + (if (optionalAllowed) optionalFiltered.size else 0)
+            val doneCount = mainFiltered.count { it.isDone }
+            Text(
+                text = "搜索「$query」· 筛选「${filter.label}」：共 $total 剂（已接种 $doneCount · 未接种 ${total - doneCount}）",
+                style = MaterialTheme.typography.bodySmall,
+                color = AppColors.TextSecondary
+            )
+        }
+
         // 主日程分组
         val sections: List<Pair<String, List<VaccineScheduleItem>>> = when (filter) {
-            VaccineFilter.ALL -> listOf(
-                "已逾期" to schedule.items.filter { it.status == VaccineDoseStatus.OVERDUE },
-                "14 天内到期" to schedule.items.filter {
+            VaccineFilter.ALL, VaccineFilter.PENDING, VaccineFilter.NOT_DONE -> listOf(
+                "已逾期" to mainFiltered.filter { it.status == VaccineDoseStatus.OVERDUE },
+                "14 天内到期" to mainFiltered.filter {
                     it.status == VaccineDoseStatus.DUE_TODAY || it.status == VaccineDoseStatus.DUE_SOON
                 },
-                "待接种" to schedule.items.filter { it.status == VaccineDoseStatus.UPCOMING },
-                "已接种" to schedule.done
+                "待接种" to mainFiltered.filter { it.status == VaccineDoseStatus.UPCOMING },
+                "已接种" to mainFiltered.filter { it.status == VaccineDoseStatus.DONE }
             )
 
-            VaccineFilter.PENDING -> listOf(
-                "已逾期" to schedule.items.filter { it.status == VaccineDoseStatus.OVERDUE },
-                "14 天内到期" to schedule.items.filter {
-                    it.status == VaccineDoseStatus.DUE_TODAY || it.status == VaccineDoseStatus.DUE_SOON
-                },
-                "待接种" to schedule.items.filter { it.status == VaccineDoseStatus.UPCOMING }
-            )
-
-            VaccineFilter.DONE -> listOf("已接种" to schedule.done)
+            VaccineFilter.DONE -> listOf("已接种" to mainFiltered)
             VaccineFilter.OPTIONAL -> emptyList()
         }.filter { it.second.isNotEmpty() }
 
-        if (filter != VaccineFilter.OPTIONAL) {
-            if (sections.isEmpty()) {
-                SectionCard {
-                    EmptyState(
-                        emoji = when (filter) {
+        if (sections.isEmpty() && !showOptionalCard) {
+            SectionCard {
+                EmptyState(
+                    emoji = if (searching) {
+                        "🔍"
+                    } else {
+                        when (filter) {
                             VaccineFilter.DONE -> "🩹"
-                            VaccineFilter.PENDING -> "🎉"
+                            VaccineFilter.PENDING, VaccineFilter.NOT_DONE -> "🎉"
                             else -> "💉"
-                        },
-                        title = when {
-                            birthDate == null && filter != VaccineFilter.DONE -> "还没有接种日程"
+                        }
+                    },
+                    title = if (searching) {
+                        "没有找到匹配的疫苗"
+                    } else {
+                        when {
                             filter == VaccineFilter.DONE -> "还没有接种记录"
                             filter == VaccineFilter.PENDING -> "没有待接种的疫苗"
+                            filter == VaccineFilter.NOT_DONE -> "没有未接种的疫苗"
+                            filter == VaccineFilter.OPTIONAL -> "暂无可选程序"
+                            birthDate == null -> "还没有接种日程"
                             else -> "还没有疫苗记录"
-                        },
-                        subtitle = when {
-                            birthDate == null && filter != VaccineFilter.DONE ->
-                                "设置出生日期后会自动生成，也可以先添加自费 / 自定义疫苗记录"
+                        }
+                    },
+                    subtitle = if (searching) {
+                        "没有名称包含「$query」且符合「${filter.label}」的疫苗；试试更换关键词或切换筛选条件。"
+                    } else {
+                        when {
                             filter == VaccineFilter.DONE -> "接种后点「标记已接种」，就能在这里看到记录"
+                            filter == VaccineFilter.PENDING ->
+                                if (birthDate == null && schedule.items.isEmpty()) "设置出生日期后会自动生成，也可以先添加自费 / 自定义疫苗记录"
+                                else "所有纳入追踪的疫苗都已完成，真棒！"
+                            filter == VaccineFilter.NOT_DONE ->
+                                if (birthDate == null && schedule.items.isEmpty()) "设置出生日期后会自动生成，也可以先添加自费 / 自定义疫苗记录"
+                                else "当前没有未接种的疫苗"
+                            filter == VaccineFilter.OPTIONAL ->
+                                if (birthDate == null) "设置出生日期后会自动生成可选程序" else "当前没有可选程序"
+                            birthDate == null -> "设置出生日期后会自动生成，也可以先添加自费 / 自定义疫苗记录"
                             else -> "所有规划内疫苗都已完成，真棒！"
                         }
+                    }
+                )
+            }
+        } else {
+            sections.forEach { (title, items) ->
+                SectionCard {
+                    Text(
+                        text = "$title · ${items.size}",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        color = AppColors.TextPrimary
                     )
-                }
-            } else {
-                sections.forEach { (title, items) ->
-                    SectionCard {
-                        Text(
-                            text = "$title · ${items.size}",
-                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                            color = AppColors.TextPrimary
+                    Spacer(Modifier.height(2.dp))
+                    items.forEachIndexed { index, item ->
+                        if (index > 0) HorizontalDivider(color = Color(0xFFF7EFEA), thickness = 1.dp)
+                        VaccineItemRow(
+                            item = item,
+                            today = today,
+                            onQuickDone = { openDone(item) },
+                            onQuickPlan = { openPlan(item) },
+                            onEdit = { openEdit(item) }
                         )
-                        Spacer(Modifier.height(2.dp))
-                        items.forEachIndexed { index, item ->
-                            if (index > 0) HorizontalDivider(color = Color(0xFFF7EFEA), thickness = 1.dp)
-                            VaccineItemRow(
-                                item = item,
-                                today = today,
-                                onQuickDone = { openDone(item) },
-                                onQuickPlan = { openPlan(item) },
-                                onEdit = { openEdit(item) }
-                            )
-                        }
                     }
                 }
             }
         }
 
         // 可选程序（未选择的乙脑/甲肝替代程序，以及尚未启用的 HPV）
-        if (schedule.optionalItems.isNotEmpty() && (filter == VaccineFilter.ALL || filter == VaccineFilter.OPTIONAL)) {
-            val expanded = filter == VaccineFilter.OPTIONAL || showOptional
+        if (showOptionalCard) {
+            val optionalLocked = filter == VaccineFilter.OPTIONAL ||
+                filter == VaccineFilter.NOT_DONE ||
+                searching
+            val expanded = optionalLocked || showOptional
             SectionCard {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(10.dp))
-                        .clickable(enabled = filter != VaccineFilter.OPTIONAL) { showOptional = !showOptional }
+                        .clickable(enabled = !optionalLocked) { showOptional = !showOptional }
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "可选接种程序 · ${schedule.optionalItems.size}",
+                            text = if (filter == VaccineFilter.NOT_DONE) {
+                                "可选程序（未接种）· ${optionalFiltered.size}"
+                            } else {
+                                "可选接种程序 · ${optionalFiltered.size}"
+                            },
                             style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                             color = AppColors.TextPrimary
                         )
@@ -540,7 +619,7 @@ fun VaccineScreen(
                             color = AppColors.TextSecondary
                         )
                     }
-                    if (filter != VaccineFilter.OPTIONAL) {
+                    if (!optionalLocked) {
                         Spacer(Modifier.width(8.dp))
                         Text(
                             text = if (showOptional) "收起" else "展开",
@@ -551,7 +630,7 @@ fun VaccineScreen(
                 }
                 if (expanded) {
                     Spacer(Modifier.height(6.dp))
-                    schedule.optionalItems.forEachIndexed { index, item ->
+                    optionalFiltered.forEachIndexed { index, item ->
                         if (index > 0) HorizontalDivider(color = Color(0xFFF7EFEA), thickness = 1.dp)
                         VaccineItemRow(
                             item = item,

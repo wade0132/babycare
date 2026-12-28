@@ -1,5 +1,6 @@
 package com.babycare.app
 
+import com.babycare.app.data.CloudClearPasswordPolicy
 import com.babycare.app.data.RecordType
 import com.babycare.app.data.RemoteFile
 import com.babycare.app.data.RemoteStore
@@ -1434,6 +1435,253 @@ class SyncTest {
             assertEquals(SyncErrorKind.NETWORK, e.kind)
             assertTrue(e.retryable)
             assertTrue(e.userMessage.contains("本机"))
+        }
+    }
+
+    // ------------------------------------------------------------------ 清除确认密码 / 四个手动操作
+
+    @Test
+    fun cloudClearPassword_defaultsTo0000AndAcceptsOnlyExactlyFourDigits() {
+        assertEquals("0000", CloudClearPasswordPolicy.DEFAULT)
+        assertEquals("0000", CloudClearPasswordPolicy.effective(null))
+        assertEquals("0000", CloudClearPasswordPolicy.effective(""))
+        assertEquals("0000", CloudClearPasswordPolicy.effective("12345"))
+        assertEquals("0000", CloudClearPasswordPolicy.effective("12a4"))
+        assertEquals("0000", CloudClearPasswordPolicy.effective(" 0000"))
+        assertEquals("2580", CloudClearPasswordPolicy.effective("2580"))
+
+        assertTrue(CloudClearPasswordPolicy.isValid("0000"))
+        assertTrue(CloudClearPasswordPolicy.isValid("9876"))
+        assertFalse(CloudClearPasswordPolicy.isValid("000"))
+        assertFalse(CloudClearPasswordPolicy.isValid("00000"))
+        assertFalse(CloudClearPasswordPolicy.isValid("00a0"))
+
+        assertTrue(CloudClearPasswordPolicy.matches(null, "0000"))
+        assertFalse(CloudClearPasswordPolicy.matches(null, "1234"))
+        assertTrue(CloudClearPasswordPolicy.matches("2580", "2580"))
+        assertFalse(CloudClearPasswordPolicy.matches("2580", "0000"))
+        assertFalse(CloudClearPasswordPolicy.matches("bad", "bad"))
+        assertTrue(CloudClearPasswordPolicy.matches("bad", "0000"))
+    }
+
+    @Test
+    fun webDavClient_deleteFile_returnsTrueOn2xx_andFalseOn404Or409() {
+        var seenMethod: String? = null
+        var seenPath: String? = null
+        var seenAuth: String? = null
+        withServer({ req ->
+            seenMethod = req.method
+            seenPath = req.path
+            seenAuth = req.headers["authorization"]
+            TestResponse(204)
+        }) { baseUrl ->
+            val client = WebDavClient(baseUrl = baseUrl, username = "u", password = "p")
+            assertTrue(client.deleteFile())
+        }
+        assertEquals("DELETE", seenMethod)
+        assertEquals("/dav/babycare/babycare-sync.json", seenPath)
+        assertEquals("Basic " + Base64.getEncoder().encodeToString("u:p".toByteArray()), seenAuth)
+
+        withServer({ TestResponse(404) }) { baseUrl ->
+            assertFalse(WebDavClient(baseUrl = baseUrl, username = "u", password = "p").deleteFile())
+        }
+        // 坚果云在父目录不存在时对文件请求返回 409（AncestorsNotFound）：云端本来就没有同步文件。
+        withServer({ TestResponse(409) }) { baseUrl ->
+            assertFalse(WebDavClient(baseUrl = baseUrl, username = "u", password = "p").deleteFile())
+        }
+    }
+
+    @Test
+    fun webDavClient_deleteFile_mapsErrorsAndNeverReportsFalseSuccess() {
+        withServer({ TestResponse(401) }) { baseUrl ->
+            try {
+                WebDavClient(baseUrl = baseUrl, username = "u", password = "p").deleteFile()
+                fail("401 应抛出认证错误")
+            } catch (e: SyncException) {
+                assertEquals(SyncErrorKind.AUTH, e.kind)
+                assertFalse(e.retryable)
+            }
+        }
+        withServer({ TestResponse(500) }) { baseUrl ->
+            try {
+                WebDavClient(baseUrl = baseUrl, username = "u", password = "p").deleteFile()
+                fail("500 应抛出服务端错误")
+            } catch (e: SyncException) {
+                assertEquals(SyncErrorKind.SERVER, e.kind)
+                assertTrue(e.retryable)
+            }
+        }
+    }
+
+    @Test
+    fun engine_pullOnly_mergesRemoteIntoLocal_withoutUploadingOrDeletingLocalOnly() {
+        val remote = FakeRemote(etag = "\"e\"")
+        remote.content = SyncCodec.encodeSnapshot(
+            SyncSnapshot(
+                records = listOf(
+                    rec("r-remote-new", updatedAt = 300),
+                    rec("r-shared", updatedAt = 100, note = "云端旧值")
+                ),
+                vaccines = listOf(vrec("v-remote", updatedAt = 300, doseKey = "HepB#1", name = "乙肝疫苗"))
+            ),
+            now = 1_000L
+        ).toByteArray(Charsets.UTF_8)
+        val local = MemoryLocalStore(
+            initial = listOf(
+                rec("r-local-only", updatedAt = 50),
+                rec("r-shared", updatedAt = 200, note = "本机新修改")
+            ),
+            initialVaccines = listOf(vrec("v-local-only", updatedAt = 50, doseKey = "custom:1", name = "五联疫苗"))
+        )
+        val engine = SyncEngine(local, remote) { 2_000L }
+
+        val result = engine.pullOnly()
+
+        assertFalse(result.uploaded)
+        assertEquals(0, result.uploadAttempts)
+        assertTrue("下载并合并绝不能上传", remote.uploadContents.isEmpty())
+        assertEquals(1, remote.fetchCount)
+        assertEquals(3, local.rows.size)
+        assertEquals("本机新修改", local.rows.getValue("r-shared").note)
+        assertEquals(200L, local.rows.getValue("r-shared").updatedAt)
+        assertNotNull(local.rows["r-local-only"])
+        assertNotNull(local.rows["r-remote-new"])
+        assertEquals(2, local.vaccineRows.size)
+        assertNotNull(local.vaccineRows["v-local-only"])
+        assertNotNull(local.vaccineRows["v-remote"])
+        assertEquals(3, result.activeRecordCount)
+        assertEquals(2, result.activeVaccineCount)
+        assertEquals(2, result.localChanged)
+        assertTrue(result.remoteExisted)
+    }
+
+    @Test
+    fun engine_pullOnly_missingRemote_isNoOpAndReportsRemoteMissing() {
+        val remote = FakeRemote(content = null)
+        val local = MemoryLocalStore(initial = listOf(rec("local", updatedAt = 10)))
+        val result = SyncEngine(local, remote).pullOnly()
+
+        assertFalse(result.remoteExisted)
+        assertFalse(result.uploaded)
+        assertEquals(0, result.localChanged)
+        assertEquals(setOf("local"), local.rows.keys)
+        assertTrue(remote.uploadContents.isEmpty())
+    }
+
+    @Test
+    fun engine_pullOnly_restoresRecordsAfterLocalWasPhysicallyCleared() {
+        val remote = FakeRemote()
+        remote.content = SyncCodec.encodeSnapshot(
+            SyncSnapshot(
+                records = listOf(rec("r1", updatedAt = 100), rec("r2", updatedAt = 200)),
+                vaccines = listOf(vrec("v1", updatedAt = 100), vrec("v2", updatedAt = 200))
+            ),
+            now = 1_000L
+        ).toByteArray(Charsets.UTF_8)
+        // 模拟「清除本地所有记录」：两张表都物理清空
+        val local = MemoryLocalStore(
+            initial = listOf(rec("r1", updatedAt = 100)),
+            initialVaccines = listOf(vrec("v1", updatedAt = 100))
+        )
+        local.rows.clear()
+        local.vaccineRows.clear()
+
+        val result = SyncEngine(local, remote).pullOnly()
+
+        assertEquals(2, local.rows.size)
+        assertEquals(2, local.vaccineRows.size)
+        assertEquals(2, result.activeRecordCount)
+        assertEquals(2, result.activeVaccineCount)
+        assertEquals(4, result.localChanged)
+        assertTrue(remote.uploadContents.isEmpty())
+    }
+
+    @Test
+    fun engine_pullOnly_corruptRemote_abortsWithoutTouchingLocal() {
+        val remote = FakeRemote(content = "{not-json".toByteArray(Charsets.UTF_8))
+        val local = MemoryLocalStore(initial = listOf(rec("local", updatedAt = 10)))
+        try {
+            SyncEngine(local, remote).pullOnly()
+            fail("损坏的云端文件应抛格式异常")
+        } catch (e: SyncException) {
+            assertEquals(SyncErrorKind.FORMAT, e.kind)
+        }
+        assertEquals(setOf("local"), local.rows.keys)
+        assertEquals(10L, local.rows.getValue("local").updatedAt)
+        assertTrue(remote.uploadContents.isEmpty())
+    }
+
+    @Test
+    fun engine_pullOnly_remoteTombstone_hidesLocalRecordButKeepsRow() {
+        val remote = FakeRemote()
+        remote.content = SyncCodec.encodeSnapshot(
+            SyncSnapshot(records = listOf(rec("a", updatedAt = 300, deleted = true))),
+            now = 1_000L
+        ).toByteArray(Charsets.UTF_8)
+        val local = MemoryLocalStore(initial = listOf(rec("a", updatedAt = 100)))
+        val result = SyncEngine(local, remote).pullOnly()
+
+        assertTrue(local.rows.getValue("a").deleted)
+        assertEquals(0, result.activeRecordCount)
+        assertEquals(1, result.totalRecordCount)
+        assertEquals(1, result.localChanged)
+        assertTrue(remote.uploadContents.isEmpty())
+    }
+
+    @Test
+    fun webDav_endToEnd_clearCloudThenPullReportsMissing_thenUploadRestores() {
+        var cloud: ByteArray? = SyncCodec.encodeSnapshot(
+            SyncSnapshot(records = listOf(rec("r-cloud", updatedAt = 100))),
+            now = 1_000L
+        ).toByteArray(Charsets.UTF_8)
+        var deleteCount = 0
+        withServer({ req ->
+            when (req.method) {
+                "GET" -> if (cloud == null) TestResponse(404) else TestResponse(200, cloud!!, mapOf("ETag" to "\"v1\""))
+                "DELETE" -> {
+                    deleteCount++
+                    if (cloud == null) TestResponse(404) else {
+                        cloud = null
+                        TestResponse(204)
+                    }
+                }
+                "MKCOL" -> TestResponse(201)
+                "PUT" -> {
+                    cloud = req.body
+                    TestResponse(201, null, mapOf("ETag" to "\"v${deleteCount + 2}\""))
+                }
+                else -> TestResponse(405)
+            }
+        }) { baseUrl ->
+            val client = WebDavClient(baseUrl = baseUrl, username = "u", password = "p")
+            val local = MemoryLocalStore(
+                initial = listOf(rec("r-local", updatedAt = 200)),
+                initialVaccines = listOf(vrec("v-local", updatedAt = 200))
+            )
+
+            // 1) 清除云端记录：只发 DELETE，不触碰本机
+            assertTrue(client.deleteFile())
+            assertEquals(1, deleteCount)
+            assertEquals(setOf("r-local"), local.rows.keys)
+            assertEquals(setOf("v-local"), local.vaccineRows.keys)
+
+            // 2) 云端文件已删除：下载并合并报告云端不存在，不改动本机、不上传
+            val pull = SyncEngine(local, client).pullOnly()
+            assertFalse(pull.remoteExisted)
+            assertFalse(pull.uploaded)
+            assertEquals(setOf("r-local"), local.rows.keys)
+
+            // 3) 上传本地记录到云端并合并：云端从空恢复为本机记录（含疫苗）
+            val push = SyncEngine(local, client).run()
+            assertTrue(push.uploaded)
+            assertTrue(cloud != null)
+            val uploaded = SyncCodec.decodeSnapshot(String(cloud!!, Charsets.UTF_8))
+            assertEquals(setOf("r-local"), uploaded.records.map { it.uid }.toSet())
+            assertEquals(setOf("v-local"), uploaded.vaccines.map { it.uid }.toSet())
+
+            // 4) 再次清除云端：DELETE 再次生效
+            assertTrue(client.deleteFile())
+            assertNull(cloud)
         }
     }
 }

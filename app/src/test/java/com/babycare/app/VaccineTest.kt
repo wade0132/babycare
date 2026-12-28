@@ -1,8 +1,10 @@
 package com.babycare.app
 
 import com.babycare.app.data.VaccineDoseStatus
+import com.babycare.app.data.VaccineFilter
 import com.babycare.app.data.VaccineLogic
 import com.babycare.app.data.VaccineProgram
+import com.babycare.app.data.VaccineQuery
 import com.babycare.app.data.VaccineRecord
 import com.babycare.app.data.VaccineReminderKind
 import com.babycare.app.data.VaccineReminderLogic
@@ -522,5 +524,103 @@ class VaccineTest {
             "下一剂：脊灰灭活疫苗（IPV）第2剂 · 26 天后（4月15日）",
             VaccineLogic.summaryText(twentyMarch, LocalDate.of(2026, 3, 20))
         )
+    }
+
+    // ------------------------------------------------------------------ 搜索与精细筛选
+
+    @Test
+    fun vaccineQuery_matchesVaccineName_caseInsensitiveAndMultiKeyword() {
+        val today = LocalDate.of(2026, 3, 20)
+        val schedule = VaccineLogic.buildSchedule(emptyList(), birth, today)
+        val dtap1 = schedule.items.first { it.doseKey == "DTaP#1" }
+        val hpv1 = schedule.optionalItems.first { it.doseKey == "2vHPV#1" }
+
+        assertTrue(VaccineQuery.matchesName(dtap1, ""))
+        assertTrue(VaccineQuery.matchesName(dtap1, "   "))
+        assertTrue(VaccineQuery.matchesName(dtap1, "百白破"))
+        assertTrue(VaccineQuery.matchesName(dtap1, "白破"))
+        assertTrue(VaccineQuery.matchesName(dtap1, "百白破 第1剂"))
+        assertFalse(VaccineQuery.matchesName(dtap1, "百白破 第2剂"))
+        assertFalse(VaccineQuery.matchesName(dtap1, "乙肝"))
+
+        // 英文缩写大小写不敏感，首尾空格忽略
+        assertTrue(VaccineQuery.matchesName(hpv1, "hpv"))
+        assertTrue(VaccineQuery.matchesName(hpv1, " HPV "))
+        assertTrue(VaccineQuery.matchesName(schedule.items.first { it.doseKey == "IPV#1" }, "ipv"))
+        assertFalse(VaccineQuery.matchesName(hpv1, "水痘"))
+    }
+
+    @Test
+    fun vaccineQuery_filterDoneAndNotDone_separatesVaccinatedFromUnvaccinated() {
+        val today = LocalDate.of(2026, 3, 20)
+        val records = listOf(
+            rec("h1", "HepB#1", "乙肝疫苗", date = LocalDate.of(2026, 1, 15)),
+            rec("c1", "custom:c1", "五联疫苗", date = LocalDate.of(2026, 2, 20), custom = true)
+        )
+        val schedule = VaccineLogic.buildSchedule(records, birth, today)
+
+        val done = VaccineQuery.filterMain(schedule.items, VaccineFilter.DONE, "")
+        val notDone = VaccineQuery.filterMain(schedule.items, VaccineFilter.NOT_DONE, "")
+        val pending = VaccineQuery.filterMain(schedule.items, VaccineFilter.PENDING, "")
+        val all = VaccineQuery.filterMain(schedule.items, VaccineFilter.ALL, "")
+
+        assertEquals(setOf("HepB#1", "custom:c1"), done.map { it.doseKey }.toSet())
+        assertTrue(done.all { it.isDone })
+        assertTrue(notDone.none { it.isDone })
+        assertEquals(schedule.items.count { !it.isDone }, notDone.size)
+        assertEquals(notDone, pending)
+        assertEquals(schedule.items.size, all.size)
+        assertEquals(done.size + notDone.size, all.size)
+        // 「未接种」含尚未到期的乙肝后续剂次
+        assertTrue(notDone.any { it.doseKey == "HepB#2" })
+        assertFalse(notDone.any { it.doseKey == "HepB#1" })
+    }
+
+    @Test
+    fun vaccineQuery_matchesOptionalPrograms_andRespectsStatusFilter() {
+        val today = LocalDate.of(2026, 3, 20)
+        val schedule = VaccineLogic.buildSchedule(emptyList(), birth, today)
+
+        // 可选程序：乙脑灭活 4 剂 + 甲肝灭活 2 剂 + 2vHPV 2 剂
+        assertTrue(schedule.optionalItems.isNotEmpty())
+        assertEquals(schedule.optionalItems.size, VaccineQuery.filterOptional(schedule.optionalItems, VaccineFilter.ALL, "").size)
+        assertEquals(
+            schedule.optionalItems.size,
+            VaccineQuery.filterOptional(schedule.optionalItems, VaccineFilter.NOT_DONE, "").size
+        )
+        assertEquals(
+            schedule.optionalItems.size,
+            VaccineQuery.filterOptional(schedule.optionalItems, VaccineFilter.OPTIONAL, "").size
+        )
+        assertTrue(VaccineQuery.filterOptional(schedule.optionalItems, VaccineFilter.DONE, "").isEmpty())
+        assertTrue(VaccineQuery.filterOptional(schedule.optionalItems, VaccineFilter.PENDING, "").isEmpty())
+
+        val hpv = VaccineQuery.filterOptional(schedule.optionalItems, VaccineFilter.NOT_DONE, "HPV")
+        assertEquals(listOf("2vHPV#1", "2vHPV#2"), hpv.map { it.doseKey })
+        assertTrue(VaccineQuery.filterOptional(schedule.optionalItems, VaccineFilter.ALL, "水痘").isEmpty())
+    }
+
+    @Test
+    fun vaccineQuery_searchCombinesWithDoneAndNotDoneFilters() {
+        val today = LocalDate.of(2026, 3, 20)
+        val records = listOf(
+            rec("h1", "HepB#1", "乙肝疫苗", date = LocalDate.of(2026, 1, 15)),
+            rec("h2", "HepB#2", "乙肝疫苗", doseLabel = "第2剂", date = LocalDate.of(2026, 2, 15))
+        )
+        val schedule = VaccineLogic.buildSchedule(records, birth, today)
+
+        val doneHepB = VaccineQuery.filterMain(schedule.items, VaccineFilter.DONE, "乙肝")
+        assertEquals(setOf("HepB#1", "HepB#2"), doneHepB.map { it.doseKey }.toSet())
+
+        val notDoneHepB = VaccineQuery.filterMain(schedule.items, VaccineFilter.NOT_DONE, "乙肝")
+        assertEquals(listOf("HepB#3"), notDoneHepB.map { it.doseKey })
+        assertTrue(notDoneHepB.none { it.isDone })
+
+        // 已接种的搜索列表不含乙肝以外的疫苗；未接种的搜索列表也不受其它剂次干扰
+        assertTrue(VaccineQuery.filterMain(schedule.items, VaccineFilter.DONE, "百白破").isEmpty())
+        assertTrue(VaccineQuery.filterMain(schedule.items, VaccineFilter.NOT_DONE, "不存在的疫苗").isEmpty())
+
+        // 「已接种」筛选不会把可选程序算进去
+        assertTrue(VaccineQuery.filterMain(schedule.items, VaccineFilter.OPTIONAL, "乙肝").isEmpty())
     }
 }

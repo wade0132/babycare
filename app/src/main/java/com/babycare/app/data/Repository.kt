@@ -173,6 +173,24 @@ class Repository(context: Context) : SyncLocalStore {
         )
     }
 
+    /**
+     * 仅清除本机全部记录（日常记录 + 疫苗接种记录），直接物理删除两张表的所有行：
+     * - 不写 tombstone、不触发同步，也不影响云端数据；
+     * - 用于「清除本地所有记录」后，可再通过「从云端下载并合并到本地」把云端记录恢复回来。
+     */
+    fun clearLocalAll(): Int {
+        val db = helper.writableDatabase
+        db.beginTransaction()
+        try {
+            val deleted = db.delete(DbHelper.TABLE_RECORDS, null, null) +
+                db.delete(DbHelper.TABLE_VACCINES, null, null)
+            db.setTransactionSuccessful()
+            return deleted
+        } finally {
+            db.endTransaction()
+        }
+    }
+
     /** 最近一次喂养（含辅食）的开始时间，没有记录时返回 null。 */
     fun latestFeedingStart(): Long? {
         val placeholders = RecordType.feedingTypes.joinToString(",") { "?" }

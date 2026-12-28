@@ -15,10 +15,17 @@
   - **异常保护**：云端文件损坏、缺少版本、版本高于当前应用或含未知记录类型时直接中止同步并提示，绝不用不完整的数据覆盖云端或清空本机。
   - **断网 / 异常处理**：断网、超时、DNS 失败、401/403、429、5xx 等都会显示明确的失败原因与最近尝试时间，不会误报「同步成功」；离线时照常记录，同步保持开启时回到前台或下一次轮询会自动重试，也可手动点「立即同步」。网络异常时本机记录不会丢失或被回滚。
   - 同步内容为喂养 / 睡眠 / 尿布 / 洗澡 / 测量 / 随记等**日常记录**与**疫苗接种记录**（含软删除 tombstone）；宝宝昵称、出生日期、提醒间隔等本机设置不同步。
+  - **四个手动操作按钮**（设置页同步卡片内，账号 / 应用密码留空沿用已保存值，且不要求打开同步开关）：
+    - **🧹 清除本地所有记录**：在二次弹窗输入确认密码后，物理清空本机 `records` 与 `vaccine_records` 两张表（不写 tombstone），**不影响云端**；同时自动暂停本机关联的自动同步，避免云端记录立刻被拉回。之后可点「从云端下载并合并」恢复云端记录，或重新打开同步开关。
+    - **🗑️ 清除云端记录**：在二次弹窗输入确认密码后，向坚果云发送 WebDAV `DELETE` 删除 `babycare/babycare-sync.json`（云端没有该文件时 `404`/父目录不存在时的 `409` 均视为「本来就没有」而非失败），**不改动本机记录**；同时暂停本机自动同步。若其他手机仍开启自动同步，它们下次同步时可能把各自的本机记录重新上传到云端。
+    - **⬇️ 从云端下载并合并**：只拉取云端文件 → 与本机按并集合并（最新 `updatedAt` 胜出、tombstone 保护）→ 写回本机；**不上传、不物理删除本机任何记录**。云端文件不存在时不改动本机；云端文件损坏 / 版本不兼容时中止并保留本机数据。
+    - **⬆️ 上传本地记录并合并**：先拉取云端并合并（较新者胜出）→ 写回本机 → 若云端缺少本机较新记录则上传并集；等同一次完整双向同步，可把清除本机/云端后的数据重新汇合。
+  - **清除确认密码**：执行「清除本地所有记录」或「清除云端记录」前必须在弹窗中输入 4 位数字确认密码，默认 **`0000`**。可在同步卡片点「修改密码」更改为其他 4 位数字（需输入当前密码并两次输入新密码，仅接受恰好 4 位数字）；密码以明文保存在应用私有 `SharedPreferences`（键 `cloud_clear_password`），仅作防误操作保护，不是账号凭据、不上传、不参与同步。密码错误、离线或服务器报错时不会执行清除，也不会误报成功。
 - **疫苗接种提醒与接种记录**（参考「谷哩」，程序表以 2026 年版为准）
   - 依据《国家免疫规划疫苗儿童免疫程序（2026 年版）》（2026 年 6 月）按宝宝出生日期自动推算每一剂的建议接种日期：乙肝（出生 / 1 / 6 月龄）、卡介苗（出生）、脊灰灭活 IPV（2 / 3 月龄）+ 减毒 bOPV（4 月龄 / 4 周岁）、百白破（**2 / 4 / 6 / 18 月龄、6 周岁共 5 剂**，2026 年版由 3/4/5 月龄调整为 2 月龄起始）、麻腮风（8 / 18 月龄）、乙脑（减毒 8 月龄 / 2 周岁；灭活 8 月龄 2 剂间隔 7–10 天、2 周岁、6 周岁）、流脑 A 群（6 / 9 月龄）与 A+C 群（3 / 6 周岁）、甲肝（减毒 18 月龄；灭活 18 月龄 / 2 周岁）、双价 HPV（**13 周岁女孩 2 剂、间隔 6 个月**，2026 年版新增纳入免疫规划）。
   - 乙脑减毒 / 灭活、甲肝减毒 / 灭活各自二选一：默认按减毒活疫苗排期，另一套放在「可选接种程序」；一旦记录了（或预约了）另一套的一剂，会自动切换到该程序并进入提醒。2vHPV 默认不打扰，有记录 / 预约后自动纳入日程与提醒。
   - 疫苗页按 **已接种 / 已逾期 / 今天接种 / 即将到期（14 天内）/ 待接种 / 可选** 分组展示每剂的建议日期与月龄、距今天数；可标记已接种（默认今天，也可补记过去日期）、填写接种地点 / 批号 / 接种后反应 / 备注，可编辑、删除（恢复为待接种日程）、设置预约日期（预约日期覆盖原建议日期并作为提醒依据）。
+  - **搜索与精细筛选**：疫苗页顶部可按疫苗名称搜索，同时匹配剂次标签（如「百白破 第1剂」），不区分大小写、支持空格分隔多个关键词；搜索与 **全部 / 待接种 / 未接种 / 已接种 / 可选程序** 五个筛选 chip 组合生效，chip 数字随搜索结果实时更新。「未接种」列出所有尚未接种的剂次（规划内待接种 + 可选程序中尚未接种的剂次）；搜索时匹配的可选程序会自动展开，并显示「共 N 剂（已接种 / 未接种）」命中统计，无结果时给出明确空状态提示。
   - 支持添加**自费 / 非免疫规划 / 自定义疫苗**（如 13 价肺炎、五联、轮状病毒、手足口、水痘、流感等，内置名称与剂次快捷选项），每条记录的已接种 / 预约日期都会进入提醒；自定义记录与规划内剂次分开保存，互不覆盖。
   - **本地通知提醒**：每个待接种剂次在建议（或预约）日期**提前 N 天**（默认 3 天，设置中可选 1 / 3 / 7 天或按 1 天步进 1–14 天）与**当天上午 09:00** 各提醒一次；同一天到期的多剂（如 2 月龄的乙肝、脊灰灭活、百白破）合并为一条通知。标记已接种、预约改期、删除记录、修改出生日期或同步到其他设备的接种记录后自动重新安排；点击通知直接打开疫苗页。提醒开关、提前天数、开机 / 覆盖安装后恢复（`BOOT_COMPLETED` / `MY_PACKAGE_REPLACED`）；已接种与可选程序不提醒。
   - 接种记录参与坚果云同步（`vaccines` 数组），合并规则与日常记录相同（并集、最新 `updatedAt` 胜出、删除用 tombstone、不物理删除本机行）。
@@ -52,14 +59,15 @@
 - **设置页**
   - 宝宝昵称、出生日期（自动计算年龄）、主要照护人；喂奶提醒开关、间隔、测试通知、通知权限状态。
   - 疫苗接种提醒：开关、提前提醒天数（1–14 天）、程序表与通知说明；未授权通知时给出提示。
-  - 坚果云多端同步：账号、应用密码、启用开关、立即同步、同步状态 / 失败原因 / 最近同步时间。
-  - 清空全部记录（二次确认，只清空日常记录、不影响疫苗记录）；关于与隐私说明。
+  - 坚果云多端同步：账号、应用密码、启用开关、立即同步、同步状态 / 失败原因 / 最近同步时间；四个手动操作按钮（清除本地所有记录 / 清除云端记录 / 从云端下载并合并 / 上传本地记录并合并）与清除确认密码修改入口。
+  - 清空日常记录（二次确认，只软删除日常记录、不影响疫苗记录；要连同本机疫苗记录一起清除请用同步卡片的「清除本地所有记录」）；关于与隐私说明。
 
 ## 坚果云同步使用说明
 
 1. 在[坚果云](https://www.jianguoyun.com/)网页端登录，进入 **账户信息 → 安全选项 → 添加应用密码**，生成一个应用密码（不是坚果云登录密码）。
 2. 打开 App「设置 → 坚果云多端同步」，填写坚果云账号（常用邮箱）与应用密码，打开「多端同步」开关或直接点「☁️ 立即同步」。状态栏显示「上次同步成功」即已生效。
 3. 在另一台手机安装同一 App，填写**相同的坚果云账号与应用密码**并开启同步。打开应用或回到前台时会自动拉取并合并；两端都保持前台时最多约 30 秒即可看到对方新增的记录。
+4. 需要更精细控制时，可使用同步卡片的四个手动按钮：先「清除云端记录」（默认确认密码 `0000`，可在卡片中修改）再「上传本地记录并合并」，可用本机数据重建云端；只换新手机时点「从云端下载并合并」即可只拉取不上传；「清除本地所有记录」只清本机并暂停自动同步，云端仍保留，之后可再下载恢复。清除本地或云端后，本机自动同步会被暂停，需要重新打开「多端同步」开关（或继续使用手动上传/下载按钮）。
 
 云端文件固定为 `https://dav.jianguoyun.com/dav/babycare/babycare-sync.json`（在坚果云「我的文件」下可见 `babycare` 文件夹及其中的 `babycare-sync.json`）。坚果云不允许直接在 WebDAV 根目录创建文件，因此 App 会在首次上传前自动创建 `babycare` 子目录（目录已存在时服务器返回 405 也视为就绪；目录不存在时 `GET`/`PUT` 返回的 409 会按「云端为空 / 父目录缺失」处理，而不是误报多设备冲突）；如果上传仍返回 404/409，会重新创建目录后再重试一次，并显示中文错误提示而不是原始 XML。请勿手动编辑同步文件；如果手动改坏或放入了不兼容的新版本格式，App 会报错并停止同步而不会覆盖它，删除/还原该文件后即可恢复。
 
@@ -68,6 +76,7 @@
 ## 同步策略与边界
 
 - **数据安全**：合并只做并集与逐条「较新者胜出」，不会因为远端为空、远端缺少某条记录或网络失败而删除本机任何记录；本机唯一会改变可见性的删除来自用户自己点击删除/清空，以及其他设备更新的 tombstone。
+- **手动清除的边界**：「清除本地所有记录」是经确认密码保护的用户显式物理清空（两张表全部行，含 tombstone），因此本机不再保留任何旧记录或删除标记；「清除云端记录」直接删除云端同步文件，不写入空快照。两者都会先暂停本机自动同步；但云端删除无法阻止仍开着自动同步的其他设备在下次同步时重新上传它们各自的本机记录。需要彻底重置多端数据时，请先在各设备清除本地或关闭同步，再在目标设备上传需要保留的记录。
 - **冲突窗口**：应用层「先合并再上传」加上 ETag 条件请求可避免绝大多数并发覆盖；若服务器忽略条件请求，两台设备在极端同时上传时仍可能有毫秒级窗口，但下一次同步会通过并集合并恢复所有记录。
 - **时钟**：`updatedAt` 取自设备系统时间，请保持手机时间自动同步；若某台设备时钟严重偏快，它的旧编辑可能被误判为更新。这是「按最新时间合并」策略的固有限制。
 - **后台同步**：应用没有常驻后台服务或定时任务；App 进程存活（含切到后台未被系统回收）时每 30 秒轮询一次，否则在下次打开 / 回到前台时立即同步。需要系统级后台定时同步时，可再引入 WorkManager。
@@ -80,11 +89,11 @@
 
 - Kotlin 2.4.21 + Jetpack Compose（Material 3，Compose BOM 2026.11.01）
 - 单 Activity + 简单状态导航（无额外 Navigation 依赖）
-- 本地存储：`SQLiteOpenHelper`（`babycare.db`，表 `records` 与 `vaccine_records`，数据库版本 3）+ `SharedPreferences`（`babycare_prefs` 设置与同步状态、`babycare_secrets` 加密后的应用密码）
+- 本地存储：`SQLiteOpenHelper`（`babycare.db`，表 `records` 与 `vaccine_records`，数据库版本 3）+ `SharedPreferences`（`babycare_prefs` 设置、同步状态与明文保存的 4 位清除确认密码、`babycare_secrets` 加密后的应用密码）
   - v1 → v2 自动迁移：新增 `uid`（稳定 UUID，旧记录迁移时随机生成并保留原有 `id`）、`updated_at`、`deleted` 列与唯一索引，已有记录不丢失。
   - v2 → v3 自动迁移：新增 `vaccine_records` 表（剂次键 `dose_key`、名称、剂次、`date_epoch_day` 日历日期、状态 DONE / PLANNED、地点 / 批号 / 反应 / 备注、`self_paid`、`custom`、`updated_at`、`deleted`、唯一 `uid` 索引），已有记录与设置不受影响。接种日期保存为 `LocalDate.toEpochDay()`，跨时区同步不会偏移一天。
-- 疫苗程序与提醒逻辑：`VaccineProgram`（2026 年版程序表，纯 Kotlin）与 `VaccineLogic` / `VaccineReminderLogic`（日程、状态、提醒事件计算，均为纯函数并有单测）。
-- 同步：`HttpURLConnection` 直连坚果云 WebDAV（GET / PUT + ETag 条件请求），`MKCOL` 自动建目录用 `Socket` / `SSLSocket` 发送（规避桌面 JVM 对自定义 HTTP 方法的限制）+ 内置 `org.json` 解析；不引入第三方网络库
+- 疫苗程序与提醒逻辑：`VaccineProgram`（2026 年版程序表，纯 Kotlin）与 `VaccineLogic` / `VaccineReminderLogic` / `VaccineQuery`（日程、状态、提醒事件、名称搜索与状态筛选，均为纯函数并有单测）。
+- 同步：`HttpURLConnection` 直连坚果云 WebDAV（GET / PUT / DELETE + ETag 条件请求），`MKCOL` 自动建目录用 `Socket` / `SSLSocket` 发送（规避桌面 JVM 对自定义 HTTP 方法的限制）+ 内置 `org.json` 解析；不引入第三方网络库。`SyncEngine.pullOnly()` 仅拉取合并，`run()` 完整双向同步；`CloudClearPasswordPolicy` 统一校验 4 位清除确认密码
 - 安全：Android Keystore `AES/GCM/NoPadding` 加密应用密码
 - 提醒：`AlarmManager.setAndAllowWhileIdle` + `BroadcastReceiver` + `NotificationCompat`（无需精确闹钟权限）
 - minSdk 26 / targetSdk 37 / compileSdk 37.2，JDK 17 字节码
@@ -98,17 +107,17 @@ app/src/main/java/com/babycare/app/
 ├── MainActivity.kt             # 入口 Activity，处理通知点击「记录喂养」/「查看疫苗」
 ├── data/
 │   ├── Models.kt               # Record / RecordType / 选项常量（含 uid / updatedAt / deleted）
-│   ├── VaccineModels.kt        # 2026 年版免疫程序表、VaccineRecord、日程/状态/提醒纯逻辑
-│   ├── Repository.kt           # SQLiteOpenHelper + 增删改查 + v1→v2→v3 迁移 + 同步写回（不物理删除）
-│   ├── Prefs.kt                # AppSettings（含疫苗提醒开关/提前天数）/ SyncMeta 与 SharedPreferences
+│   ├── VaccineModels.kt        # 2026 年版免疫程序表、VaccineRecord、日程/状态/提醒/搜索筛选纯逻辑
+│   ├── Repository.kt           # SQLiteOpenHelper + 增删改查 + v1→v2→v3 迁移 + 同步写回（不物理删除）+ 清除本地全部记录
+│   ├── Prefs.kt                # AppSettings（含疫苗提醒开关/提前天数）/ SyncMeta / 清除确认密码与 SharedPreferences
 │   ├── SecretStore.kt          # Android Keystore AES/GCM 加密保存应用密码
-│   ├── SyncModels.kt           # 同步快照（records + vaccines）、合并规则、JSON 编解码（schema v1/v2）、RemoteStore 接口
+│   ├── SyncModels.kt           # 同步快照（records + vaccines）、合并规则、JSON 编解码（schema v1/v2）、清除密码策略、RemoteStore 接口
 │   ├── Stats.kt                # 统计逻辑 + ReminderLogic（纯函数，有单测）
 │   └── TimeText.kt             # 时长文案
 ├── sync/
-│   ├── WebDavClient.kt         # 坚果云 WebDAV 客户端（子目录 + MKCOL、GET/PUT、Basic 认证、条件请求、错误映射与 XML 清洗）
-│   ├── SyncEngine.kt           # 拉取 → 合并（日常记录 + 疫苗记录）→ 写本机 → 上传 / 冲突重试（纯 JVM 可测）
-│   └── SyncManager.kt          # Android 侧协调：读取配置与密码、IO 线程执行、记录同步结果
+│   ├── WebDavClient.kt         # 坚果云 WebDAV 客户端（子目录 + MKCOL、GET/PUT/DELETE、Basic 认证、条件请求、错误映射与 XML 清洗）
+│   ├── SyncEngine.kt           # 拉取 → 合并（日常记录 + 疫苗记录）→ 写本机 → 上传 / 冲突重试；仅下载合并 pullOnly()（纯 JVM 可测）
+│   └── SyncManager.kt          # Android 侧协调：读取配置与密码、IO 线程执行、清除本地/云端、仅下载/上传合并、记录同步结果
 ├── reminder/
 │   ├── ReminderScheduler.kt    # 喂奶提醒调度、通知、稍后提醒、测试通知
 │   ├── ReminderReceiver.kt     # 到点广播 / 稍后提醒广播
@@ -117,15 +126,15 @@ app/src/main/java/com/babycare/app/
 │   └── BootReceiver.kt         # 开机 / 覆盖安装后恢复喂奶与疫苗提醒
 └── ui/
     ├── Theme.kt / Format.kt / Components.kt
-    ├── MainViewModel.kt        # 状态管理、疫苗记录操作、同步去抖/轮询/手动触发、同步后刷新记录与提醒
+    ├── MainViewModel.kt        # 状态管理、疫苗记录操作、同步去抖/轮询/手动触发、四个手动同步操作与清除密码、同步后刷新记录与提醒
     ├── AppRoot.kt              # 顶栏 + 底部导航 + 疫苗页 + 添加/编辑弹层 + 前台轮询 + 通知深链
     ├── AddRecordSheet.kt       # 添加 / 编辑记录面板（全部类型）
-    ├── VaccineScreen.kt        # 疫苗日程页 + 接种/预约编辑面板 + 自费/自定义疫苗
+    ├── VaccineScreen.kt        # 疫苗日程页 + 名称搜索/状态筛选 + 接种/预约编辑面板 + 自费/自定义疫苗
     ├── TodayScreen.kt / TrendsScreen.kt / ScheduleScreen.kt / SettingsScreen.kt
 app/src/test/java/com/babycare/app/
 ├── LogicTest.kt                # 12 个原有逻辑测试
-├── SyncTest.kt                 # 52 个同步测试（合并、v1/v2 编解码、疫苗同步、引擎冲突/离线、WebDAV 客户端与 409/MKCOL/PROPFIND）
-└── VaccineTest.kt              # 14 个疫苗测试（2026 程序表、状态、预约覆盖、可选程序、HPV、自定义疫苗、提醒时间、摘要）
+├── SyncTest.kt                 # 61 个同步测试（合并、v1/v2 编解码、疫苗同步、引擎冲突/离线、WebDAV 客户端与 409/MKCOL/PROPFIND/DELETE、仅下载/上传合并、清除密码与云端清除端到端）
+└── VaccineTest.kt              # 18 个疫苗测试（2026 程序表、状态、预约覆盖、可选程序、HPV、自定义疫苗、提醒时间、摘要、名称搜索与已接种/未接种精细筛选）
 ```
 
 ## 构建
@@ -142,7 +151,7 @@ $env:Path = "$env:JAVA_HOME\bin;C:\Users\Wade\tools\gradle-9.9.1\bin;$env:Path"
 # cmd /c mklink /J C:\Users\Wade\babycare_build "C:\Users\Wade\Documents\默认项目\babycare"
 cd C:\Users\Wade\babycare_build
 gradle.bat --no-daemon assembleDebug        # 生成 app/build/outputs/apk/debug/app-debug.apk
-gradle.bat --no-daemon testDebugUnitTest    # 78 个单元测试（12 逻辑 + 52 同步/WebDAV + 14 疫苗）
+gradle.bat --no-daemon testDebugUnitTest    # 91 个单元测试（12 逻辑 + 61 同步/WebDAV + 18 疫苗）
 ```
 
 > `gradle.properties` 已加 `android.overridePathCheck=true`，因此在中文路径下 `assembleDebug` 也能直接成功；但单元测试建议在 ASCII 路径（目录联接即可）下运行。项目自带的 `gradlew.bat` 在包含中文的路径下会因批处理脚本编码问题找不到 wrapper jar，请改用上面的目录联接或本机 `gradle`。

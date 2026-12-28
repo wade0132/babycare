@@ -5,6 +5,7 @@ import android.content.Intent
 import android.os.Build
 import android.provider.Settings
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -39,6 +40,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -72,10 +74,18 @@ fun SettingsScreen(
     syncState: SyncUiState,
     onSaveSyncConfig: (username: String, password: String?, enabled: Boolean) -> Unit,
     onSyncNow: (username: String, password: String?) -> Unit,
+    onClearLocalAll: (clearPassword: String) -> Unit,
+    onClearCloud: (username: String, password: String?, clearPassword: String) -> Unit,
+    onDownloadAndMerge: (username: String, password: String?) -> Unit,
+    onUploadAndMerge: (username: String, password: String?) -> Unit,
+    onVerifyClearPassword: (String) -> Boolean,
+    onChangeClearPassword: (String) -> Boolean,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     var showClearDialog by remember { mutableStateOf(false) }
+    var clearTarget by remember { mutableStateOf("") } // "" 无 / "local" 清除本机 / "cloud" 清除云端
+    var showChangePasswordDialog by remember { mutableStateOf(false) }
     var syncUsername by rememberSaveable(settings.syncUsername) { mutableStateOf(settings.syncUsername) }
     var syncPassword by remember { mutableStateOf("") }
 
@@ -533,16 +543,90 @@ fun SettingsScreen(
                     modifier = Modifier.weight(1f)
                 )
             }
+            Spacer(Modifier.height(12.dp))
+            Text(
+                text = "更多操作",
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                color = AppColors.TextPrimary
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = "以下操作同样使用上面的账号和应用密码（留空沿用已保存的密码），不需要打开同步开关。",
+                style = MaterialTheme.typography.bodySmall,
+                color = AppColors.TextHint
+            )
+            Spacer(Modifier.height(8.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                SyncActionButton(
+                    text = "🧹 清除本地所有记录",
+                    enabled = !syncState.syncing,
+                    danger = true,
+                    onClick = { clearTarget = "local" }
+                )
+                SyncActionButton(
+                    text = "🗑️ 清除云端记录",
+                    enabled = !syncState.syncing,
+                    danger = true,
+                    onClick = { clearTarget = "cloud" }
+                )
+                SyncActionButton(
+                    text = "⬇️ 从云端下载并合并",
+                    enabled = !syncState.syncing,
+                    onClick = {
+                        onDownloadAndMerge(syncUsername, syncPassword.takeIf { it.isNotBlank() })
+                        syncPassword = ""
+                    }
+                )
+                SyncActionButton(
+                    text = "⬆️ 上传本地记录并合并",
+                    enabled = !syncState.syncing,
+                    onClick = {
+                        onUploadAndMerge(syncUsername, syncPassword.takeIf { it.isNotBlank() })
+                        syncPassword = ""
+                    }
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = "清除本地：删除本机全部日常记录与疫苗记录，云端不受影响，同时暂停自动同步。清除云端：删除坚果云上的同步文件，本机不受影响，同时暂停自动同步；若其他手机仍开启自动同步，可能把各自记录重新上传。下载并合并：只从云端拉取并与本机按最新修改时间合并，不上传、不删除本机记录。上传并合并：先拉取合并，再把并集上传到云端。",
+                style = MaterialTheme.typography.bodySmall,
+                color = AppColors.TextHint
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "清除确认密码：4 位数字，默认 0000（仅作误操作保护，保存在本机）",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AppColors.TextSecondary,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = "修改密码",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = AppColors.Rose,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { showChangePasswordDialog = true }
+                        .padding(horizontal = 6.dp, vertical = 6.dp)
+                )
+            }
             Spacer(Modifier.height(10.dp))
+            val manualMessage = syncState.actionMessage
+            val manualIsError = syncState.actionIsError
             val statusError = when {
                 syncState.configError.isNotBlank() -> syncState.configError
-                settings.syncEnabled && syncState.lastError.isNotBlank() -> syncState.lastError
+                settings.syncEnabled && manualMessage.isBlank() && syncState.lastError.isNotBlank() -> syncState.lastError
                 else -> ""
             }
             Surface(
                 shape = RoundedCornerShape(14.dp),
                 color = when {
                     syncState.syncing -> AppColors.RoseSoft
+                    manualMessage.isNotBlank() -> if (manualIsError) Color(0xFFFFF1F0) else Color(0xFFEFF8F1)
                     statusError.isNotBlank() -> Color(0xFFFFF1F0)
                     settings.syncEnabled && syncState.lastSuccessAt > 0L -> Color(0xFFEFF8F1)
                     else -> Color(0xFFFAF4F0)
@@ -558,6 +642,20 @@ fun SettingsScreen(
                             style = MaterialTheme.typography.bodyMedium,
                             color = AppColors.RoseDark
                         )
+
+                        manualMessage.isNotBlank() -> {
+                            Text(
+                                text = if (manualIsError) "⚠️ 操作未完成" else "✅ 操作完成",
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
+                                color = if (manualIsError) Color(0xFFB3261E) else Color(0xFF2E6B45)
+                            )
+                            Spacer(Modifier.height(3.dp))
+                            Text(
+                                text = manualMessage,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (manualIsError) Color(0xFFB3261E) else AppColors.TextSecondary
+                            )
+                        }
 
                         statusError.isNotBlank() -> {
                             Text(
@@ -638,7 +736,7 @@ fun SettingsScreen(
                 }
                 TextButton(onClick = { showClearDialog = true }, enabled = recordsCount > 0) {
                     Text(
-                        text = "清空记录",
+                        text = "清空日常记录",
                         color = if (recordsCount > 0) MaterialTheme.colorScheme.error else AppColors.TextHint,
                         fontWeight = FontWeight.SemiBold
                     )
@@ -676,10 +774,10 @@ fun SettingsScreen(
             onDismissRequest = { showClearDialog = false },
             shape = RoundedCornerShape(24.dp),
             containerColor = Color.White,
-            title = { Text("清空所有记录？", color = AppColors.TextPrimary) },
+            title = { Text("清空日常记录？", color = AppColors.TextPrimary) },
             text = {
                 Text(
-                    text = "将删除全部 $recordsCount 条喂养、睡眠等日常记录（疫苗记录不受影响），清空后无法恢复。" +
+                    text = "将删除全部 $recordsCount 条喂养、睡眠等日常记录（疫苗记录不受影响；如需连同疫苗记录一起清除本机数据，请使用上方同步卡片的「清除本地所有记录」），清空后无法恢复。" +
                         if (settings.syncEnabled) {
                             "\n\n已开启坚果云同步：清空操作会同步到同一坚果云账户的其他设备。"
                         } else "",
@@ -701,6 +799,255 @@ fun SettingsScreen(
             }
         )
     }
+
+    if (clearTarget.isNotBlank()) {
+        val target = clearTarget
+        ClearRecordsConfirmDialog(
+            target = target,
+            recordsCount = recordsCount,
+            vaccinesCount = vaccinesCount,
+            onVerifyPassword = onVerifyClearPassword,
+            onDismiss = { clearTarget = "" },
+            onConfirm = { password ->
+                clearTarget = ""
+                if (target == "cloud") {
+                    onClearCloud(syncUsername, syncPassword.takeIf { it.isNotBlank() }, password)
+                    syncPassword = ""
+                } else {
+                    onClearLocalAll(password)
+                }
+            }
+        )
+    }
+
+    if (showChangePasswordDialog) {
+        ChangeClearPasswordDialog(
+            onVerifyPassword = onVerifyClearPassword,
+            onChangePassword = onChangeClearPassword,
+            onDismiss = { showChangePasswordDialog = false }
+        )
+    }
+}
+
+@Composable
+private fun SyncActionButton(
+    text: String,
+    onClick: () -> Unit,
+    enabled: Boolean = true,
+    danger: Boolean = false
+) {
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        shape = RoundedCornerShape(14.dp),
+        color = if (danger) Color(0xFFFFF1F0) else Color(0xFFFAF4F0),
+        border = BorderStroke(1.dp, if (danger) Color(0xFFFFD6D2) else AppColors.CardBorder),
+        shadowElevation = 0.dp
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelLarge,
+            color = when {
+                !enabled -> AppColors.TextHint
+                danger -> Color(0xFFB3261E)
+                else -> AppColors.RoseDark
+            },
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+        )
+    }
+}
+
+@Composable
+private fun ClearRecordsConfirmDialog(
+    target: String,
+    recordsCount: Int,
+    vaccinesCount: Int,
+    onVerifyPassword: (String) -> Boolean,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit
+) {
+    val isCloud = target == "cloud"
+    var password by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(24.dp),
+        containerColor = Color.White,
+        title = {
+            Text(
+                text = if (isCloud) "清除云端记录？" else "清除本地所有记录？",
+                color = AppColors.TextPrimary
+            )
+        },
+        text = {
+            Column {
+                Text(
+                    text = if (isCloud) {
+                        "将删除坚果云上的同步文件（日常记录与疫苗记录都会从云端移除），本机记录不受影响；操作前会自动暂停本机的自动同步。\n\n" +
+                            "注意：若其他手机仍开启自动同步，它们下次同步时可能把各自的本机记录重新上传到云端。\n\n" +
+                            "请输入 4 位清除确认密码以继续（默认 0000，可在同步卡片中修改）。"
+                    } else {
+                        "将删除本机全部 $recordsCount 条日常记录和 $vaccinesCount 条疫苗记录（本机无法恢复），云端记录不受影响；操作前会自动暂停本机的自动同步。\n\n" +
+                            "之后可通过「从云端下载并合并」把云端记录恢复到本机。\n\n" +
+                            "请输入 4 位清除确认密码以继续（默认 0000，可在同步卡片中修改）。"
+                    },
+                    color = AppColors.TextSecondary
+                )
+                Spacer(Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { input ->
+                        password = input.filter { it.isDigit() }.take(4)
+                        error = ""
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    label = { Text("清除确认密码") },
+                    placeholder = { Text("4 位数字") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = settingsFieldColors()
+                )
+                if (error.isNotBlank()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = error,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFFB3261E)
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                if (password.length != 4 || !onVerifyPassword(password)) {
+                    error = "清除确认密码不正确（默认为 0000，可在同步卡片中修改）"
+                } else {
+                    onConfirm(password)
+                }
+            }) {
+                Text(
+                    text = if (isCloud) "确认清除云端" else "确认清除本机",
+                    color = MaterialTheme.colorScheme.error,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消", color = AppColors.TextSecondary)
+            }
+        }
+    )
+}
+
+@Composable
+private fun ChangeClearPasswordDialog(
+    onVerifyPassword: (String) -> Boolean,
+    onChangePassword: (String) -> Boolean,
+    onDismiss: () -> Unit
+) {
+    var current by remember { mutableStateOf("") }
+    var newPassword by remember { mutableStateOf("") }
+    var confirmPassword by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf("") }
+    var changed by remember { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(24.dp),
+        containerColor = Color.White,
+        title = { Text("修改清除确认密码", color = AppColors.TextPrimary) },
+        text = {
+            Column {
+                Text(
+                    text = "清除确认密码用于清除本地/云端记录前的二次确认，必须是 4 位数字；默认 0000，仅作误操作保护，忘记后无法找回，请妥善记住。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AppColors.TextSecondary
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = current,
+                    onValueChange = { current = it.filter { c -> c.isDigit() }.take(4); error = "" },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    label = { Text("当前密码") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = settingsFieldColors()
+                )
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(
+                    value = newPassword,
+                    onValueChange = { newPassword = it.filter { c -> c.isDigit() }.take(4); error = "" },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    label = { Text("新密码（4 位数字）") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = settingsFieldColors()
+                )
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(
+                    value = confirmPassword,
+                    onValueChange = { confirmPassword = it.filter { c -> c.isDigit() }.take(4); error = "" },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    label = { Text("再次输入新密码") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = settingsFieldColors()
+                )
+                if (error.isNotBlank()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = error,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFFB3261E)
+                    )
+                }
+                if (changed) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "✅ 清除确认密码已修改，下次清除时请使用新密码。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFF2E6B45)
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                when {
+                    current.length != 4 || !onVerifyPassword(current) ->
+                        error = "当前密码不正确"
+                    newPassword.length != 4 ->
+                        error = "新密码必须是 4 位数字"
+                    newPassword != confirmPassword ->
+                        error = "两次输入的新密码不一致"
+                    !onChangePassword(newPassword) ->
+                        error = "保存新密码失败，请重试"
+                    else -> {
+                        changed = true
+                        current = ""
+                        newPassword = ""
+                        confirmPassword = ""
+                        error = ""
+                    }
+                }
+            }) {
+                Text("保存新密码", color = AppColors.Rose, fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(if (changed) "关闭" else "取消", color = AppColors.TextSecondary)
+            }
+        }
+    )
 }
 
 @Composable

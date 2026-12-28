@@ -303,6 +303,53 @@ data class VaccineSchedule(
         items.filter { it.status == VaccineDoseStatus.DUE_TODAY || it.status == VaccineDoseStatus.DUE_SOON }
 }
 
+/** 疫苗页的筛选类别：全部 / 待接种（规划内未完成）/ 未接种（含可选程序）/ 已接种 / 可选程序。 */
+enum class VaccineFilter(val label: String) {
+    ALL("全部"),
+    PENDING("待接种"),
+    NOT_DONE("未接种"),
+    DONE("已接种"),
+    OPTIONAL("可选程序")
+}
+
+/** 疫苗名称搜索与状态筛选的纯逻辑（供界面与 JVM 单元测试共用）。 */
+object VaccineQuery {
+
+    /**
+     * 按关键词搜索疫苗名称（同时匹配剂次标签，如「百白破 第1剂」）。
+     * 不区分大小写、忽略首尾空格；多个空格分隔的关键词需全部命中；空关键词匹配所有条目。
+     */
+    fun matchesName(item: VaccineScheduleItem, query: String): Boolean {
+        val tokens = query.trim().lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (tokens.isEmpty()) return true
+        val haystack = "${item.vaccineName} ${item.doseLabel}".lowercase()
+        return tokens.all { haystack.contains(it) }
+    }
+
+    /** 过滤主日程条目（全部 / 待接种 / 未接种 / 已接种）；「可选程序」筛选下主日程为空。 */
+    fun filterMain(items: List<VaccineScheduleItem>, filter: VaccineFilter, query: String): List<VaccineScheduleItem> =
+        items.filter { item ->
+            matchesName(item, query) && when (filter) {
+                VaccineFilter.ALL -> true
+                VaccineFilter.PENDING, VaccineFilter.NOT_DONE -> item.isPending
+                VaccineFilter.DONE -> item.isDone
+                VaccineFilter.OPTIONAL -> false
+            }
+        }
+
+    /** 过滤可选程序条目：仅在「全部 / 未接种 / 可选程序」筛选下展示。 */
+    fun filterOptional(
+        optionalItems: List<VaccineScheduleItem>,
+        filter: VaccineFilter,
+        query: String
+    ): List<VaccineScheduleItem> = optionalItems.filter { item ->
+        matchesName(item, query) && when (filter) {
+            VaccineFilter.ALL, VaccineFilter.NOT_DONE, VaccineFilter.OPTIONAL -> true
+            VaccineFilter.PENDING, VaccineFilter.DONE -> false
+        }
+    }
+}
+
 /** 疫苗接种日程的纯逻辑计算（不依赖 Android，可在 JVM 单元测试中验证）。 */
 object VaccineLogic {
 

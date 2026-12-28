@@ -334,7 +334,19 @@ fun AppRoot(
                     },
                     onSyncNow = { username, password ->
                         vm.updateSyncConfig(username, password, enabled = true, andSync = true)
-                    }
+                    },
+                    onClearLocalAll = { clearPassword -> vm.clearLocalAllRecords(clearPassword) },
+                    onClearCloud = { username, password, clearPassword ->
+                        vm.clearCloudRecords(username, password, clearPassword)
+                    },
+                    onDownloadAndMerge = { username, password ->
+                        vm.downloadAndMergeFromCloud(username, password)
+                    },
+                    onUploadAndMerge = { username, password ->
+                        vm.uploadAndMergeToCloud(username, password)
+                    },
+                    onVerifyClearPassword = { input -> vm.verifyCloudClearPassword(input) },
+                    onChangeClearPassword = { newPassword -> vm.changeCloudClearPassword(newPassword) }
                 )
             }
         }

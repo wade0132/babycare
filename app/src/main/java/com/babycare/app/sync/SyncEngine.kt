@@ -119,6 +119,35 @@ class SyncEngine(
         )
     }
 
+    /**
+     * 仅「从云端下载并合并到本机」：拉取云端文件 → 与本机并集合并（最新者胜出、tombstone 保护）→ 写回本机，
+     * **不上传**、不删除本机任何记录。云端文件不存在时不做任何改动。
+     * 解析失败 / 版本不兼容同样抛异常中止，绝不污染本机。
+     */
+    fun pullOnly(): SyncRunResult {
+        val remoteFile = remote.fetch()
+        val remoteSnapshot = if (remoteFile == null) SyncSnapshot() else decode(remoteFile)
+        val localRecords = local.loadAllForSync()
+        val localVaccines = local.loadVaccinesForSync()
+        val merged = SyncMerge.merge(localRecords, remoteSnapshot.records)
+        val mergedVaccines = VaccineMerge.merge(localVaccines, remoteSnapshot.vaccines)
+        val localChanged = if (remoteFile == null) {
+            0
+        } else {
+            local.applyMergedForSync(merged) + local.applyMergedVaccinesForSync(mergedVaccines)
+        }
+        return SyncRunResult(
+            localChanged = localChanged,
+            uploaded = false,
+            activeRecordCount = merged.count { !it.deleted },
+            remoteExisted = remoteFile != null,
+            uploadAttempts = 0,
+            totalRecordCount = merged.size,
+            activeVaccineCount = mergedVaccines.count { !it.deleted },
+            totalVaccineCount = mergedVaccines.size
+        )
+    }
+
     private fun decode(file: RemoteFile): SyncSnapshot {
         val text = String(file.content, Charsets.UTF_8).removePrefix("\uFEFF")
         return try {

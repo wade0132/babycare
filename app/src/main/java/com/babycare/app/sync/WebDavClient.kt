@@ -92,6 +92,35 @@ class WebDavClient(
         }
     }
 
+    /**
+     * 删除云端同步文件（用户手动「清除云端记录」）。不触碰本机数据，也不要求在本地目录上做 MKCOL。
+     * 返回 true 表示云端确有文件并被删除；false 表示云端本来就没有同步文件（404，或父目录不存在时的 409）。
+     */
+    fun deleteFile(): Boolean {
+        val conn = openUrl(fileUrl, "DELETE")
+        try {
+            val code = conn.responseCode
+            if (code in 200..299) {
+                drainError(conn)
+                return true
+            }
+            if (code == HTTP_NOT_FOUND || code == HTTP_CONFLICT) {
+                // 与 fetch 相同：坚果云在 babycare 目录不存在时对文件请求返回 409（AncestorsNotFound），
+                // 此时云端本来就没有可清除的同步文件。
+                drainError(conn)
+                return false
+            }
+            val detail = readErrorDetail(conn)
+            throw mapHttpError(code, detail)
+        } catch (e: SyncException) {
+            throw e
+        } catch (e: IOException) {
+            throw networkError(e)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
     private fun uploadWithFolderRetry(content: ByteArray, etag: String?, conditional: Boolean): String? {
         ensureFolder()
         return try {

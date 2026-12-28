@@ -114,6 +114,17 @@ class Prefs(context: Context) {
             .apply()
     }
 
+    /** 清除本地/云端记录时要求输入的 4 位数字密码（默认 0000，可在设置中修改）。仅作误操作保护，不是安全凭据。 */
+    fun loadCloudClearPassword(): String =
+        CloudClearPasswordPolicy.effective(sp.getString(KEY_CLOUD_CLEAR_PASSWORD, null))
+
+    /** 修改清除确认密码；不是恰好 4 位数字时返回 false 且不保存。 */
+    fun saveCloudClearPassword(password: String): Boolean {
+        if (!CloudClearPasswordPolicy.isValid(password)) return false
+        sp.edit().putString(KEY_CLOUD_CLEAR_PASSWORD, password).apply()
+        return true
+    }
+
     fun hasAskedNotification(): Boolean = sp.getBoolean(KEY_ASKED_NOTIFICATION, false)
 
     fun setAskedNotification() {
@@ -138,5 +149,6 @@ class Prefs(context: Context) {
         const val KEY_SYNC_LAST_ERROR_AT = "sync_last_error_at"
         const val KEY_VACCINE_REMINDER_ENABLED = "vaccine_reminder_enabled"
         const val KEY_VACCINE_REMINDER_DAYS = "vaccine_reminder_days"
+        const val KEY_CLOUD_CLEAR_PASSWORD = "cloud_clear_password"
     }
 }

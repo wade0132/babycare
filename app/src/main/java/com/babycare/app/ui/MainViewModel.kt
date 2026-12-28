@@ -7,6 +7,7 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.babycare.app.data.AppSettings
+import com.babycare.app.data.CloudClearPasswordPolicy
 import com.babycare.app.data.Prefs
 import com.babycare.app.data.Record
 import com.babycare.app.data.Repository
@@ -18,6 +19,7 @@ import com.babycare.app.data.VaccineRecord
 import com.babycare.app.data.VaccineStatus
 import com.babycare.app.reminder.ReminderScheduler
 import com.babycare.app.reminder.VaccineScheduler
+import com.babycare.app.sync.CloudWipeOutcome
 import com.babycare.app.sync.SyncManager
 import com.babycare.app.sync.SyncOutcome
 import kotlinx.coroutines.CancellationException
@@ -37,7 +39,10 @@ data class SyncUiState(
     val lastLocalChanged: Int = 0,
     val lastUploaded: Boolean = false,
     /** 配置校验失败（未填写账号/应用密码或密码无法安全保存）时的提示。 */
-    val configError: String = ""
+    val configError: String = "",
+    /** 手动操作（清除本地/云端、下载、上传等）的结果提示，显示在同步卡片里。 */
+    val actionMessage: String = "",
+    val actionIsError: Boolean = false
 )
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
@@ -257,7 +262,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val effectiveEnabled = if (configError.isEmpty()) wantEnabled else false
         prefs.saveSyncConfig(username = trimmed, enabled = effectiveEnabled)
         settings = prefs.load()
-        syncState = syncState.copy(configError = configError, lastLocalChanged = 0, lastUploaded = false)
+        syncState = syncState.copy(
+            configError = configError,
+            lastLocalChanged = 0,
+            lastUploaded = false,
+            actionMessage = "",
+            actionIsError = false
+        )
         if (effectiveEnabled) {
             if (andSync) {
                 pendingSyncJob?.cancel()
@@ -313,7 +324,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private suspend fun runSyncOnce() {
         if (!settings.syncEnabled) return
-        syncState = syncState.copy(syncing = true, configError = "")
+        syncState = syncState.copy(
+            syncing = true,
+            configError = "",
+            actionMessage = "",
+            actionIsError = false
+        )
         val outcome = try {
             syncManager.syncNow()
         } catch (e: CancellationException) {
@@ -356,5 +372,229 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             lastLocalChanged = localChanged,
             lastUploaded = uploaded
         )
+    }
+
+    // ---------------------------------------------------------------- 同步手动操作
+
+    /**
+     * 保存手动同步操作（下载 / 上传 / 清除云端）输入的账号与应用密码，但不改变「多端同步」开关状态。
+     * 返回错误文案；空字符串表示配置可用。
+     */
+    private fun saveManualSyncCredentials(username: String, newPassword: String?): String {
+        val trimmed = username.trim()
+        var error = ""
+        if (!newPassword.isNullOrBlank() && !prefs.saveSyncPassword(newPassword)) {
+            error = "无法使用系统安全存储保存应用密码，请重试"
+        }
+        val current = prefs.load()
+        prefs.saveSyncConfig(username = trimmed, enabled = current.syncEnabled)
+        val updated = prefs.load()
+        if (error.isEmpty() && trimmed.isEmpty()) error = "请填写坚果云账号（常用邮箱）"
+        if (error.isEmpty() && !updated.syncHasPassword) {
+            error = "请填写坚果云应用密码（在坚果云「安全选项」中生成，不是登录密码）"
+        }
+        settings = updated
+        return error
+    }
+
+    /**
+     * 仅清除本机全部记录（日常记录 + 疫苗记录），不影响云端；需先通过清除确认密码。
+     * 同时暂停「多端同步」开关（账号与应用密码保留），避免云端记录在下次自动同步时立刻又被拉回本机。
+     * 清空在 IO 线程且与同步互斥执行，避免和正在运行的同步互相覆盖。
+     */
+    fun clearLocalAllRecords(clearPassword: String) {
+        if (!verifyCloudClearPassword(clearPassword)) {
+            syncState = syncState.copy(actionMessage = "清除密码不正确，未清除本机记录", actionIsError = true)
+            return
+        }
+        pendingSyncJob?.cancel()
+        rerunRequested = false
+        prefs.saveSyncConfig(settings.syncUsername, false)
+        settings = prefs.load()
+        launchManualOp {
+            val deleted = try {
+                syncManager.clearLocalAll()
+            } catch (e: Exception) {
+                return@launchManualOp ManualResult.Failed("清除本机记录失败：${e.message ?: e.javaClass.simpleName}")
+            }
+            if (deleted <= 0) {
+                ManualResult.Done(
+                    "本机本来就没有记录；已暂停自动同步。",
+                    localChanged = 0,
+                    refreshReminders = true,
+                    clearVaccineNotification = true
+                )
+            } else {
+                ManualResult.Done(
+                    "已清除本机全部记录（日常记录与疫苗记录，共 $deleted 行），云端记录未受影响；已暂停自动同步。可点「从云端下载并合并」恢复云端记录，或重新打开多端同步开关。",
+                    localChanged = deleted,
+                    refreshReminders = true,
+                    clearVaccineNotification = true
+                )
+            }
+        }
+    }
+
+    fun verifyCloudClearPassword(password: String): Boolean =
+        CloudClearPasswordPolicy.matches(prefs.loadCloudClearPassword(), password)
+
+    /** 修改清除本地/云端记录的 4 位数字确认密码；不是恰好 4 位数字时返回 false 且不保存。 */
+    fun changeCloudClearPassword(newPassword: String): Boolean = prefs.saveCloudClearPassword(newPassword)
+
+    /**
+     * 清除云端记录（界面已做二次弹窗与密码确认，这里再校验一次密码）：
+     * 删除坚果云上的同步文件；本机记录不动；操作前自动暂停「多端同步」开关，避免本机记录立刻又被自动上传。
+     */
+    fun clearCloudRecords(username: String, newPassword: String?, clearPassword: String) {
+        if (!verifyCloudClearPassword(clearPassword)) {
+            syncState = syncState.copy(actionMessage = "清除密码不正确，未清除云端记录", actionIsError = true)
+            return
+        }
+        val error = saveManualSyncCredentials(username, newPassword)
+        if (error.isNotEmpty()) {
+            syncState = syncState.copy(configError = error, actionMessage = "", actionIsError = false)
+            return
+        }
+        pendingSyncJob?.cancel()
+        rerunRequested = false
+        prefs.saveSyncConfig(username.trim(), false)
+        settings = prefs.load()
+        launchManualOp {
+            when (val out = syncManager.clearCloud()) {
+                is CloudWipeOutcome.Cleared -> ManualResult.Done(
+                    if (out.remoteExisted) {
+                        "已清除云端记录（坚果云上的同步文件已删除）；本机记录未受影响；已暂停自动同步。若其他手机仍开启自动同步，可能把各自的本机记录重新上传到云端。"
+                    } else {
+                        "云端本来就没有同步记录；已暂停自动同步。"
+                    }
+                )
+
+                is CloudWipeOutcome.Failure -> ManualResult.Failed(
+                    "${out.error.userMessage}（已暂停自动同步；本机记录未受影响）"
+                )
+            }
+        }
+    }
+
+    /** 从云端下载记录并合并到本地：只拉取、合并、写本机，不上传，也不删除本机记录。 */
+    fun downloadAndMergeFromCloud(username: String, newPassword: String?) {
+        val error = saveManualSyncCredentials(username, newPassword)
+        if (error.isNotEmpty()) {
+            syncState = syncState.copy(configError = error, actionMessage = "", actionIsError = false)
+            return
+        }
+        pendingSyncJob?.cancel()
+        launchManualOp {
+            when (val out = syncManager.pullNow()) {
+                is SyncOutcome.Success -> {
+                    val r = out.result
+                    if (!r.remoteExisted) {
+                        ManualResult.Done("云端还没有同步记录（同步文件不存在），本机记录未改动。")
+                    } else {
+                        ManualResult.Done(
+                            "已从云端下载并合并：本机新增/更新 ${r.localChanged} 条，现有 ${r.activeRecordCount} 条日常记录、${r.activeVaccineCount} 条疫苗记录。",
+                            r.localChanged
+                        )
+                    }
+                }
+
+                is SyncOutcome.Failure -> ManualResult.Failed(out.error.userMessage, out.localChanged)
+                is SyncOutcome.Skipped -> ManualResult.Failed(out.reason)
+            }
+        }
+    }
+
+    /** 上传本地记录到云端并合并：拉取云端 → 并集合并（较新者胜出）→ 写本机 → 需要时上传。 */
+    fun uploadAndMergeToCloud(username: String, newPassword: String?) {
+        val error = saveManualSyncCredentials(username, newPassword)
+        if (error.isNotEmpty()) {
+            syncState = syncState.copy(configError = error, actionMessage = "", actionIsError = false)
+            return
+        }
+        pendingSyncJob?.cancel()
+        launchManualOp {
+            when (val out = syncManager.pushNow()) {
+                is SyncOutcome.Success -> {
+                    val r = out.result
+                    val prefix = if (r.uploaded) "已上传并合并到云端" else "合并完成（云端已是最新，无需重复上传）"
+                    ManualResult.Done(
+                        "$prefix：云端现有 ${r.activeRecordCount} 条日常记录、${r.activeVaccineCount} 条疫苗记录；本机合并更新 ${r.localChanged} 条。",
+                        r.localChanged
+                    )
+                }
+
+                is SyncOutcome.Failure -> ManualResult.Failed(out.error.userMessage, out.localChanged)
+                is SyncOutcome.Skipped -> ManualResult.Failed(out.reason)
+            }
+        }
+    }
+
+    private sealed interface ManualResult {
+        data class Done(
+            val message: String,
+            val localChanged: Int = 0,
+            val refreshReminders: Boolean = localChanged > 0,
+            val clearVaccineNotification: Boolean = false
+        ) : ManualResult
+
+        data class Failed(val message: String, val localChanged: Int = 0) : ManualResult
+    }
+
+    /** 执行一次手动同步操作：串行更新 UI 状态、刷新数据，并在本地数据变化后重排提醒。 */
+    private fun launchManualOp(block: suspend () -> ManualResult) {
+        syncState = syncState.copy(
+            syncing = true,
+            configError = "",
+            actionMessage = "",
+            actionIsError = false
+        )
+        viewModelScope.launch {
+            val result = try {
+                block()
+            } catch (e: CancellationException) {
+                syncState = syncState.copy(syncing = false)
+                throw e
+            } catch (e: Exception) {
+                ManualResult.Failed("操作出现异常：${e.message ?: e.javaClass.simpleName}")
+            }
+            val message = when (result) {
+                is ManualResult.Done -> result.message
+                is ManualResult.Failed -> result.message
+            }
+            val isError = result is ManualResult.Failed
+            val localChanged = when (result) {
+                is ManualResult.Done -> result.localChanged
+                is ManualResult.Failed -> result.localChanged
+            }
+            val refreshReminders = when (result) {
+                is ManualResult.Done -> result.refreshReminders
+                is ManualResult.Failed -> result.localChanged > 0
+            }
+            val meta = prefs.loadSyncMeta()
+            settings = prefs.load()
+            records = repo.getAll()
+            vaccines = repo.getAllVaccines()
+            if (refreshReminders) {
+                ReminderScheduler.refreshFromData(getApplication())
+                val clearNotification = (result as? ManualResult.Done)?.clearVaccineNotification == true
+                VaccineScheduler.refreshFromData(getApplication(), clearNotification = clearNotification)
+                settings = prefs.load()
+                now = System.currentTimeMillis()
+                val today = LocalDate.now()
+                if (selectedDate.isAfter(today)) selectedDate = today
+            }
+            syncState = syncState.copy(
+                syncing = false,
+                lastSuccessAt = meta.lastSuccessAt,
+                lastAttemptAt = meta.lastAttemptAt,
+                lastError = meta.lastError.ifBlank { if (isError) message else "" },
+                lastErrorAt = meta.lastErrorAt.takeIf { it > 0L }
+                    ?: if (isError) System.currentTimeMillis() else 0L,
+                lastLocalChanged = localChanged,
+                lastUploaded = false,
+                actionMessage = message,
+                actionIsError = isError
+            )
+        }
     }
 }
