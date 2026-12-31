@@ -2,6 +2,8 @@ package com.babycare.app.sync
 
 import com.babycare.app.data.RemoteFile
 import com.babycare.app.data.RemoteStore
+import com.babycare.app.data.BirthDateRules
+import com.babycare.app.data.BirthDateValue
 import com.babycare.app.data.SyncCodec
 import com.babycare.app.data.SyncErrorKind
 import com.babycare.app.data.SyncException
@@ -30,7 +32,9 @@ data class SyncRunResult(
     /** 合并后仍然有效的疫苗记录数（不含 tombstone）。 */
     val activeVaccineCount: Int = 0,
     /** 合并后同步文件中的疫苗记录总数（含 tombstone）。 */
-    val totalVaccineCount: Int = 0
+    val totalVaccineCount: Int = 0,
+    /** 本次是否把云端更新的出生日期写回了本机设置。 */
+    val birthDateChanged: Boolean = false
 )
 
 /**
@@ -64,16 +68,23 @@ class SyncEngine(
             val localVaccines = local.loadVaccinesForSync()
             val merged = SyncMerge.merge(localRecords, remoteSnapshot.records)
             val mergedVaccines = VaccineMerge.merge(localVaccines, remoteSnapshot.vaccines)
+            val mergedBirth = BirthDateRules.winner(
+                local.loadBirthDateForSync(),
+                BirthDateValue(remoteSnapshot.birthDate, remoteSnapshot.birthDateUpdatedAt)
+            )
 
             localChangedTotal += local.applyMergedForSync(merged)
             localChangedTotal += local.applyMergedVaccinesForSync(mergedVaccines)
+            val birthDateChanged = local.applyMergedBirthDateForSync(mergedBirth) > 0
 
             val remoteSorted = remoteSnapshot.records.sortedBy { it.uid }
             val remoteVaccinesSorted = remoteSnapshot.vaccines.sortedBy { it.uid }
+            val remoteBirth = BirthDateValue(remoteSnapshot.birthDate, remoteSnapshot.birthDateUpdatedAt)
             val needUpload = remoteFile == null ||
                 remoteSnapshot.schemaVersion < SYNC_SCHEMA_VERSION ||
                 remoteSorted != merged ||
-                remoteVaccinesSorted != mergedVaccines
+                remoteVaccinesSorted != mergedVaccines ||
+                remoteBirth != mergedBirth
             if (!needUpload) {
                 return SyncRunResult(
                     localChanged = localChangedTotal,
@@ -83,12 +94,18 @@ class SyncEngine(
                     uploadAttempts = attempt - 1,
                     totalRecordCount = merged.size,
                     activeVaccineCount = mergedVaccines.count { !it.deleted },
-                    totalVaccineCount = mergedVaccines.size
+                    totalVaccineCount = mergedVaccines.size,
+                    birthDateChanged = birthDateChanged
                 )
             }
 
             val payload = SyncCodec.encodeSnapshot(
-                SyncSnapshot(records = merged, vaccines = mergedVaccines),
+                SyncSnapshot(
+                    records = merged,
+                    vaccines = mergedVaccines,
+                    birthDate = mergedBirth.date,
+                    birthDateUpdatedAt = mergedBirth.updatedAt
+                ),
                 now()
             ).toByteArray(Charsets.UTF_8)
             try {
@@ -101,7 +118,8 @@ class SyncEngine(
                     uploadAttempts = attempt,
                     totalRecordCount = merged.size,
                     activeVaccineCount = mergedVaccines.count { !it.deleted },
-                    totalVaccineCount = mergedVaccines.size
+                    totalVaccineCount = mergedVaccines.size,
+                    birthDateChanged = birthDateChanged
                 )
             } catch (e: SyncException) {
                 if (e.kind == SyncErrorKind.CONFLICT && e.retryable && attempt <= maxConflictRetries) {
@@ -131,6 +149,15 @@ class SyncEngine(
         val localVaccines = local.loadVaccinesForSync()
         val merged = SyncMerge.merge(localRecords, remoteSnapshot.records)
         val mergedVaccines = VaccineMerge.merge(localVaccines, remoteSnapshot.vaccines)
+        val mergedBirth = BirthDateRules.winner(
+            local.loadBirthDateForSync(),
+            BirthDateValue(remoteSnapshot.birthDate, remoteSnapshot.birthDateUpdatedAt)
+        )
+        val birthDateChanged = if (remoteFile == null) {
+            false
+        } else {
+            local.applyMergedBirthDateForSync(mergedBirth) > 0
+        }
         val localChanged = if (remoteFile == null) {
             0
         } else {
@@ -144,7 +171,8 @@ class SyncEngine(
             uploadAttempts = 0,
             totalRecordCount = merged.size,
             activeVaccineCount = mergedVaccines.count { !it.deleted },
-            totalVaccineCount = mergedVaccines.size
+            totalVaccineCount = mergedVaccines.size,
+            birthDateChanged = birthDateChanged
         )
     }
 

@@ -1,0 +1,36 @@
+name = "babycare-reminder"
+main = "src/index.js"
+compatibility_date = "2025-09-01"
+
+# Cloudflare Cron Triggers 使用 UTC。每 5 分钟检查一次，
+# 对 Asia/Shanghai 本地时间同样约每 5 分钟；疫苗提醒会在本地 09:00 之后首次检查时发送。
+[triggers]
+crons = ["*/5 * * * *"]
+
+[vars]
+TIMEZONE = "Asia/Shanghai"
+
+# 与 App 设置页保持一致（宝宝昵称、出生日期、提醒间隔不会通过坚果云同步）
+BIRTH_DATE = ""                 # 可选兜底：宝宝出生日期 YYYY-MM-DD；1.0.1 起 App 会把出生日期随同步文件写入云端 birthDate，Worker 优先用云端值，仅云端缺少时才用这里
+REMINDER_INTERVAL_MINUTES = "180"   # 喂奶提醒间隔（分钟），与 App 设置一致；允许 30–720
+VACCINE_REMINDER_DAYS = "3"         # 疫苗提前提醒天数，与 App 设置一致；允许 1–14
+
+FEEDING_REMINDER_ENABLED = "true"   # 不需要时改成 "false"
+VACCINE_REMINDER_ENABLED = "true"   # 不需要时改成 "false"
+ERROR_NOTIFY = "true"               # 同步失败时通过 PushPlus 每天提醒一次
+
+# 以下为可选配置，默认值即可
+# SYNC_URL = "https://dav.jianguoyun.com/dav/babycare/babycare-sync.json"
+# PUSHPLUS_CHANNEL = "wechat"
+# PUSHPLUS_TEMPLATE = "txt"
+
+# 密钥（不要把明文写进本文件）：
+#   npx wrangler secret put PUSHPLUS_TOKEN
+#   npx wrangler secret put NUTSTORE_USERNAME
+#   npx wrangler secret put NUTSTORE_PASSWORD
+#   npx wrangler secret put ADMIN_KEY
+
+[[kv_namespaces]]
+binding = "STATE"
+id = "f15d9fe0033c465ab3d9cd3c84af5d52"
+

@@ -1,0 +1,17 @@
+{
+  "name": "babycare-reminder",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Cloudflare Worker: 读取坚果云 BabyCare 同步文件，通过 PushPlus 推送喂奶与疫苗提醒（App 关闭也能收到）",
+  "scripts": {
+    "test": "node test/reminder.test.js",
+    "dev": "wrangler dev --test-scheduled",
+    "deploy": "wrangler deploy",
+    "tail": "wrangler tail"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}
+

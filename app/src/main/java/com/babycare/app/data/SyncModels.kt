@@ -1,8 +1,9 @@
-package com.babycare.app.data
+﻿package com.babycare.app.data
 
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
+import java.time.LocalDate
 
 /**
  * 当前同步文件格式版本。
@@ -150,8 +151,45 @@ data class SyncSnapshot(
     val records: List<SyncRecord> = emptyList(),
     val vaccines: List<VaccineRecord> = emptyList(),
     /** 这份快照来自哪个版本的云端文件（v1 读取后会在下次同步时升级上传为 v2）。 */
-    val schemaVersion: Int = SYNC_SCHEMA_VERSION
+    val schemaVersion: Int = SYNC_SCHEMA_VERSION,
+    /** 宝宝出生日期（YYYY-MM-DD，可选字段；1.0.1 起同步，供云端按出生日期推算疫苗计划）。 */
+    val birthDate: String? = null,
+    /** 出生日期最近一次修改时间（毫秒时间戳），用于多端「最新者胜出」。 */
+    val birthDateUpdatedAt: Long = 0L
 )
+
+/** 宝宝出生日期及其修改时间，用于多端同步合并。 */
+data class BirthDateValue(
+    val date: String? = null,
+    val updatedAt: Long = 0L
+)
+
+/** 出生日期的校验与合并规则（纯函数）。 */
+object BirthDateRules {
+    private val PATTERN = Regex("^\\d{4}-\\d{2}-\\d{2}$")
+
+    /** 只接受合法的 YYYY-MM-DD；空值或非法值一律返回 null。 */
+    fun normalize(raw: String?): String? {
+        val text = raw?.trim().orEmpty()
+        if (!PATTERN.matches(text)) return null
+        return try {
+            LocalDate.parse(text).toString()
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /** 合并本机与云端的出生日期：合法值优先、修改时间新者胜出，相同时间取日期字典序较大者，保证多端收敛。 */
+    fun winner(local: BirthDateValue, remote: BirthDateValue): BirthDateValue {
+        val l = BirthDateValue(normalize(local.date), local.updatedAt.coerceAtLeast(0L))
+        val r = BirthDateValue(normalize(remote.date), remote.updatedAt.coerceAtLeast(0L))
+        if (l.date == null && r.date == null) return BirthDateValue(null, 0L)
+        if (l.date == null) return r
+        if (r.date == null) return l
+        if (l.updatedAt != r.updatedAt) return if (l.updatedAt > r.updatedAt) l else r
+        return if (l.date >= r.date) l else r
+    }
+}
 
 class SyncFormatException(message: String) : Exception(message)
 
@@ -171,12 +209,16 @@ object SyncCodec {
         for (v in snapshot.vaccines.sortedBy { it.uid }) {
             vaccinesArray.put(vaccineToJson(v))
         }
-        return JSONObject()
+        val root = JSONObject()
             .put("schemaVersion", SYNC_SCHEMA_VERSION)
             .put("updatedAt", now)
             .put("records", recordsArray)
             .put("vaccines", vaccinesArray)
-            .toString()
+        BirthDateRules.normalize(snapshot.birthDate)?.let { birth ->
+            root.put("birthDate", birth)
+            if (snapshot.birthDateUpdatedAt > 0L) root.put("birthDateUpdatedAt", snapshot.birthDateUpdatedAt)
+        }
+        return root.toString()
     }
 
     private fun recordToJson(r: SyncRecord): JSONObject = JSONObject().apply {
@@ -263,7 +305,20 @@ object SyncCodec {
                 vaccines.add(parseVaccine(o, i))
             }
         }
-        return SyncSnapshot(records = records, vaccines = vaccines, schemaVersion = schema)
+        // birthDate 是 1.0.1 新增的可选字段：缺失或非法时按 null 处理，不阻断旧文件同步。
+        val birthDate = BirthDateRules.normalize(root.opt("birthDate") as? String)
+        val birthDateUpdatedAt = if (birthDate == null) {
+            0L
+        } else {
+            (root.opt("birthDateUpdatedAt") as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L
+        }
+        return SyncSnapshot(
+            records = records,
+            vaccines = vaccines,
+            schemaVersion = schema,
+            birthDate = birthDate,
+            birthDateUpdatedAt = birthDateUpdatedAt
+        )
     }
 
     private fun parseRecord(o: JSONObject, index: Int): SyncRecord {
@@ -403,6 +458,12 @@ interface SyncLocalStore {
 
     /** 把疫苗记录的合并结果写回本机（只插入或更新，绝不物理删除任何行）。 */
     fun applyMergedVaccinesForSync(vaccines: List<VaccineRecord>): Int = 0
+
+    /** 本机当前的出生日期与修改时间（可选，默认无）。 */
+    fun loadBirthDateForSync(): BirthDateValue = BirthDateValue()
+
+    /** 把合并后的出生日期写回本机设置；有变化返回 1，否则返回 0。 */
+    fun applyMergedBirthDateForSync(value: BirthDateValue): Int = 0
 }
 
 data class RemoteFile(val content: ByteArray, val etag: String?)

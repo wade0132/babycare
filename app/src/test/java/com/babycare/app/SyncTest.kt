@@ -1,6 +1,8 @@
 package com.babycare.app
 
 import com.babycare.app.data.CloudClearPasswordPolicy
+import com.babycare.app.data.BirthDateRules
+import com.babycare.app.data.BirthDateValue
 import com.babycare.app.data.RecordType
 import com.babycare.app.data.RemoteFile
 import com.babycare.app.data.RemoteStore
@@ -87,7 +89,8 @@ class SyncTest {
 
     private class MemoryLocalStore(
         initial: List<SyncRecord> = emptyList(),
-        initialVaccines: List<VaccineRecord> = emptyList()
+        initialVaccines: List<VaccineRecord> = emptyList(),
+        var birthDate: BirthDateValue = BirthDateValue()
     ) : SyncLocalStore {
         val rows = LinkedHashMap<String, SyncRecord>()
         val vaccineRows = LinkedHashMap<String, VaccineRecord>()
@@ -135,6 +138,15 @@ class SyncTest {
                 }
             }
             return changed
+        }
+
+        override fun loadBirthDateForSync(): BirthDateValue = birthDate
+
+        override fun applyMergedBirthDateForSync(value: BirthDateValue): Int {
+            val winner = BirthDateRules.winner(birthDate, value)
+            if (winner == birthDate) return 0
+            birthDate = winner
+            return 1
         }
     }
 
@@ -1683,5 +1695,133 @@ class SyncTest {
             assertTrue(client.deleteFile())
             assertNull(cloud)
         }
+    }
+
+    // ------------------------------------------------------------------ 出生日期同步（1.0.1）
+
+    @Test
+    fun birthDateRules_normalizeAndWinner() {
+        assertEquals("2026-01-31", BirthDateRules.normalize(" 2026-01-31 "))
+        assertNull(BirthDateRules.normalize("2026-02-30"))
+        assertNull(BirthDateRules.normalize("2026/01/31"))
+        assertNull(BirthDateRules.normalize(""))
+        assertNull(BirthDateRules.normalize(null))
+
+        // 只有一边有值：有效值胜出
+        assertEquals(
+            BirthDateValue("2026-03-01", 10),
+            BirthDateRules.winner(BirthDateValue(null, 0), BirthDateValue("2026-03-01", 10))
+        )
+        assertEquals(
+            BirthDateValue("2026-03-01", 10),
+            BirthDateRules.winner(BirthDateValue("2026-03-01", 10), BirthDateValue(null, 99))
+        )
+        // 两边都有值：修改时间新者胜出
+        assertEquals(
+            BirthDateValue("2026-04-01", 200),
+            BirthDateRules.winner(BirthDateValue("2026-03-01", 100), BirthDateValue("2026-04-01", 200))
+        )
+        // 时间相同：取字典序较大者，保证多端收敛
+        assertEquals(
+            BirthDateValue("2026-05-01", 5),
+            BirthDateRules.winner(BirthDateValue("2026-03-01", 5), BirthDateValue("2026-05-01", 5))
+        )
+        assertEquals(
+            BirthDateValue("2026-05-01", 5),
+            BirthDateRules.winner(BirthDateValue("2026-05-01", 5), BirthDateValue("2026-03-01", 5))
+        )
+    }
+
+    @Test
+    fun codec_roundTripsBirthDate_andOldPayloadsWithoutItStillRead() {
+        val snapshot = SyncSnapshot(
+            records = listOf(rec("r1", updatedAt = 10)),
+            vaccines = listOf(vrec("v1", updatedAt = 10)),
+            birthDate = "2026-02-15",
+            birthDateUpdatedAt = 123456L
+        )
+        val text = SyncCodec.encodeSnapshot(snapshot, now = 999L)
+        val root = JSONObject(text)
+        assertEquals("2026-02-15", root.getString("birthDate"))
+        assertEquals(123456L, root.getLong("birthDateUpdatedAt"))
+        val decoded = SyncCodec.decodeSnapshot(text)
+        assertEquals("2026-02-15", decoded.birthDate)
+        assertEquals(123456L, decoded.birthDateUpdatedAt)
+
+        // 没有出生日期的旧文件（以及非法出生日期）仍可读取，不阻断同步
+        val legacy = JSONObject(text).apply { remove("birthDate"); remove("birthDateUpdatedAt") }.toString()
+        val legacySnapshot = SyncCodec.decodeSnapshot(legacy)
+        assertNull(legacySnapshot.birthDate)
+        assertEquals(0L, legacySnapshot.birthDateUpdatedAt)
+        val invalid = JSONObject(text).put("birthDate", "2026-02-30").put("birthDateUpdatedAt", 5).toString()
+        val invalidSnapshot = SyncCodec.decodeSnapshot(invalid)
+        assertNull(invalidSnapshot.birthDate)
+        assertEquals(0L, invalidSnapshot.birthDateUpdatedAt)
+    }
+
+    @Test
+    fun engine_pullsRemoteBirthDateIntoLocal_andUploadsLocalBirthDate() {
+        // 云端有更新的出生日期：写回本机，不上传
+        val remoteFile = FakeRemote(
+            content = SyncCodec.encodeSnapshot(
+                SyncSnapshot(records = emptyList(), vaccines = emptyList(), birthDate = "2026-01-15", birthDateUpdatedAt = 500L),
+                now = 500L
+            ).toByteArray(Charsets.UTF_8),
+            etag = "e1"
+        )
+        val local = MemoryLocalStore(birthDate = BirthDateValue(null, 0L))
+        val pulled = SyncEngine(local, remoteFile).run()
+        assertFalse(pulled.uploaded)
+        assertTrue(pulled.birthDateChanged)
+        assertEquals(BirthDateValue("2026-01-15", 500L), local.birthDate)
+
+        // 本机有更新的出生日期：上传合并结果
+        val remote2 = FakeRemote()
+        val local2 = MemoryLocalStore(birthDate = BirthDateValue("2026-06-01", 700L))
+        val pushed = SyncEngine(local2, remote2).run()
+        assertTrue(pushed.uploaded)
+        assertEquals(1, remote2.uploadContents.size)
+        val uploaded = remote2.decodedSnapshot()
+        assertEquals("2026-06-01", uploaded.birthDate)
+        assertEquals(700L, uploaded.birthDateUpdatedAt)
+    }
+
+    @Test
+    fun engine_secondSyncWithSameBirthDate_isIdempotent() {
+        val remote = FakeRemote()
+        val local = MemoryLocalStore(birthDate = BirthDateValue("2026-06-01", 700L))
+        assertTrue(SyncEngine(local, remote).run().uploaded)
+        val second = SyncEngine(local, remote).run()
+        assertFalse(second.uploaded)
+        assertFalse(second.birthDateChanged)
+        assertEquals(1, remote.uploadContents.size)
+    }
+
+    @Test
+    fun engine_pullOnly_updatesBirthDateWithoutUploading() {
+        val remote = FakeRemote(
+            content = SyncCodec.encodeSnapshot(
+                SyncSnapshot(records = emptyList(), vaccines = emptyList(), birthDate = "2026-07-01", birthDateUpdatedAt = 900L),
+                now = 900L
+            ).toByteArray(Charsets.UTF_8),
+            etag = "e9"
+        )
+        val local = MemoryLocalStore(birthDate = BirthDateValue("2026-01-01", 100L))
+        val result = SyncEngine(local, remote).pullOnly()
+        assertTrue(result.birthDateChanged)
+        assertFalse(result.uploaded)
+        assertEquals(0, remote.uploadContents.size)
+        assertEquals(BirthDateValue("2026-07-01", 900L), local.birthDate)
+
+        // 云端没有出生日期时，本机有效值保留，不被清空
+        val remoteOld = FakeRemote(
+            content = SyncCodec.encodeSnapshot(SyncSnapshot(records = emptyList(), vaccines = emptyList()), now = 1L)
+                .toByteArray(Charsets.UTF_8),
+            etag = "e0"
+        )
+        val local2 = MemoryLocalStore(birthDate = BirthDateValue("2026-01-01", 100L))
+        val result2 = SyncEngine(local2, remoteOld).pullOnly()
+        assertFalse(result2.birthDateChanged)
+        assertEquals(BirthDateValue("2026-01-01", 100L), local2.birthDate)
     }
 }

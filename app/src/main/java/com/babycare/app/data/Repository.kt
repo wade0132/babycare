@@ -101,6 +101,7 @@ class DbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_V
 class Repository(context: Context) : SyncLocalStore {
     private val appContext = context.applicationContext
     private val helper = DbHelper(appContext)
+    private val prefs = Prefs(appContext)
 
     /** 界面可见的记录（已软删除的 tombstone 不显示，但行仍保留在数据库中）。 */
     fun getAll(): List<Record> {
@@ -446,6 +447,34 @@ class Repository(context: Context) : SyncLocalStore {
         } finally {
             db.endTransaction()
         }
+    }
+
+    /**
+     * 同步读取出生日期（YYYY-MM-DD；本机从未设置时为 null）。
+     * 旧版本（1.0.0 及之前）设置过出生日期但还没有修改时间时，视为 0（云端的有效值会胜出）。
+     */
+    override fun loadBirthDateForSync(): BirthDateValue {
+        val settings = prefs.load()
+        val date = BirthDateRules.normalize(settings.birthDate)
+        return if (date == null) BirthDateValue(null, 0L)
+        else BirthDateValue(date, settings.birthDateUpdatedAt.coerceAtLeast(0L))
+    }
+
+    /**
+     * 把合并后的出生日期写回本机设置（只更新出生日期相关字段，不触碰其他设置）。
+     * 返回 1 表示本机出生日期有变化，否则返回 0。
+     */
+    override fun applyMergedBirthDateForSync(value: BirthDateValue): Int {
+        val incoming = BirthDateRules.normalize(value.date) ?: return 0
+        val current = prefs.load()
+        val local = BirthDateValue(BirthDateRules.normalize(current.birthDate), current.birthDateUpdatedAt)
+        val winner = BirthDateRules.winner(local, BirthDateValue(incoming, value.updatedAt.coerceAtLeast(0L)))
+        val localDate = local.date.orEmpty()
+        val winnerDate = winner.date.orEmpty()
+        val winnerUpdatedAt = winner.updatedAt.coerceAtLeast(0L)
+        if (winnerDate == localDate && winnerUpdatedAt == current.birthDateUpdatedAt.coerceAtLeast(0L)) return 0
+        prefs.saveBirthDate(winnerDate, winnerUpdatedAt)
+        return 1
     }
 
     private fun findUidById(id: Long): String? {

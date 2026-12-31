@@ -1,10 +1,11 @@
-package com.babycare.app.sync
+﻿package com.babycare.app.sync
 
 import android.content.Context
 import com.babycare.app.data.Prefs
 import com.babycare.app.data.Repository
 import com.babycare.app.data.SyncErrorKind
 import com.babycare.app.data.SyncException
+import com.babycare.app.data.BirthDateValue
 import com.babycare.app.data.SyncLocalStore
 import com.babycare.app.data.SyncRecord
 import com.babycare.app.data.VaccineRecord
@@ -192,5 +193,10 @@ class SyncManager(context: Context) {
 
         override fun applyMergedVaccinesForSync(vaccines: List<VaccineRecord>): Int =
             delegate.applyMergedVaccinesForSync(vaccines).also { changed += it }
+
+        override fun loadBirthDateForSync(): BirthDateValue = delegate.loadBirthDateForSync()
+
+        override fun applyMergedBirthDateForSync(value: BirthDateValue): Int =
+            delegate.applyMergedBirthDateForSync(value).also { changed += it }
     }
 }

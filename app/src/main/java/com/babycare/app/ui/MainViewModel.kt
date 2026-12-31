@@ -1,4 +1,4 @@
-package com.babycare.app.ui
+﻿package com.babycare.app.ui
 
 import android.app.Application
 import androidx.compose.runtime.getValue
@@ -7,6 +7,8 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.babycare.app.data.AppSettings
+import com.babycare.app.data.BirthDateRules
+import com.babycare.app.data.BirthDateValue
 import com.babycare.app.data.CloudClearPasswordPolicy
 import com.babycare.app.data.Prefs
 import com.babycare.app.data.Record
@@ -211,8 +213,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun setBabyName(name: String) =
         updateSettings(settings.copy(babyName = name.take(12)))
 
-    fun setBirthDate(date: String) =
-        updateSettings(settings.copy(birthDate = date))
+    /**
+     * 设置宝宝出生日期（同步到云端供云提醒推算未登记疫苗）。
+     * 只有值确实变化时才刷新修改时间，空字符串表示清除；同步写回本机时走
+     * [Prefs.saveBirthDate]，保留云端记录的修改时间，不会再次触发上传。
+     */
+    fun setBirthDate(date: String) {
+        val normalized = BirthDateRules.normalize(date).orEmpty()
+        val old = BirthDateRules.normalize(settings.birthDate).orEmpty()
+        if (normalized == old) return
+        val updated = settings.copy(
+            birthDate = normalized,
+            birthDateUpdatedAt = if (normalized.isEmpty()) 0L else System.currentTimeMillis()
+        )
+        updateSettings(updated)
+        requestSync()
+    }
 
     fun setCaregiver(name: String) =
         updateSettings(settings.copy(caregiver = name.take(10)))
@@ -348,13 +364,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             is SyncOutcome.Failure -> outcome.localChanged
             is SyncOutcome.Skipped -> 0
         }
+        val birthDateChanged = outcome is SyncOutcome.Success && outcome.result.birthDateChanged
         val uploaded = (outcome as? SyncOutcome.Success)?.result?.uploaded ?: false
         val meta = prefs.loadSyncMeta()
         settings = prefs.load()
         records = repo.getAll()
         vaccines = repo.getAllVaccines()
-        if (localChanged > 0) {
-            // 拉取到了其他设备的新记录：按最新数据重新安排喂奶提醒与疫苗提醒。
+        if (localChanged > 0 || birthDateChanged) {
+            // 拉取到了其他设备的新记录/出生日期：按最新数据重新安排喂奶提醒与疫苗提醒。
             ReminderScheduler.refreshFromData(getApplication())
             VaccineScheduler.refreshFromData(getApplication())
             settings = prefs.load()
@@ -491,9 +508,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     if (!r.remoteExisted) {
                         ManualResult.Done("云端还没有同步记录（同步文件不存在），本机记录未改动。")
                     } else {
+                        val changed = r.localChanged + if (r.birthDateChanged) 1 else 0
                         ManualResult.Done(
-                            "已从云端下载并合并：本机新增/更新 ${r.localChanged} 条，现有 ${r.activeRecordCount} 条日常记录、${r.activeVaccineCount} 条疫苗记录。",
-                            r.localChanged
+                            "已从云端下载并合并：本机新增/更新 ${r.localChanged} 条，现有 ${r.activeRecordCount} 条日常记录、${r.activeVaccineCount} 条疫苗记录。" +
+                                if (r.birthDateChanged) "出生日期已同步更新。" else "",
+                            changed
                         )
                     }
                 }
@@ -517,9 +536,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 is SyncOutcome.Success -> {
                     val r = out.result
                     val prefix = if (r.uploaded) "已上传并合并到云端" else "合并完成（云端已是最新，无需重复上传）"
+                    val changed = r.localChanged + if (r.birthDateChanged) 1 else 0
                     ManualResult.Done(
-                        "$prefix：云端现有 ${r.activeRecordCount} 条日常记录、${r.activeVaccineCount} 条疫苗记录；本机合并更新 ${r.localChanged} 条。",
-                        r.localChanged
+                        "$prefix：云端现有 ${r.activeRecordCount} 条日常记录、${r.activeVaccineCount} 条疫苗记录；本机合并更新 ${r.localChanged} 条。" +
+                            if (r.birthDateChanged) "出生日期已同步更新。" else "",
+                        changed
                     )
                 }
 

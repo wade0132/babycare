@@ -5,6 +5,8 @@ import android.content.Context
 data class AppSettings(
     val babyName: String = DEFAULT_BABY_NAME,
     val birthDate: String = "",
+    /** 出生日期最近一次修改时间（毫秒时间戳），用于云端/多端「最新者胜出」同步；0 表示从未设置。 */
+    val birthDateUpdatedAt: Long = 0L,
     val caregiver: String = "妈妈",
     val reminderEnabled: Boolean = true,
     val intervalMinutes: Int = 180,
@@ -47,6 +49,7 @@ class Prefs(context: Context) {
         babyName = sp.getString(KEY_BABY_NAME, AppSettings.DEFAULT_BABY_NAME)?.takeIf { it.isNotBlank() }
             ?: AppSettings.DEFAULT_BABY_NAME,
         birthDate = sp.getString(KEY_BIRTH_DATE, "") ?: "",
+        birthDateUpdatedAt = sp.getLong(KEY_BIRTH_DATE_UPDATED_AT, 0L),
         caregiver = sp.getString(KEY_CAREGIVER, "妈妈")?.takeIf { it.isNotBlank() } ?: "妈妈",
         reminderEnabled = sp.getBoolean(KEY_REMINDER_ENABLED, true),
         intervalMinutes = sp.getInt(KEY_INTERVAL, 180)
@@ -65,6 +68,7 @@ class Prefs(context: Context) {
         sp.edit()
             .putString(KEY_BABY_NAME, settings.babyName)
             .putString(KEY_BIRTH_DATE, settings.birthDate)
+            .putLong(KEY_BIRTH_DATE_UPDATED_AT, settings.birthDateUpdatedAt)
             .putString(KEY_CAREGIVER, settings.caregiver)
             .putBoolean(KEY_REMINDER_ENABLED, settings.reminderEnabled)
             .putInt(KEY_INTERVAL, settings.intervalMinutes)
@@ -82,6 +86,17 @@ class Prefs(context: Context) {
         sp.edit()
             .putString(KEY_SYNC_USERNAME, username)
             .putBoolean(KEY_SYNC_ENABLED, enabled)
+            .apply()
+    }
+
+    /**
+     * 只更新出生日期及其修改时间，不触碰其他设置。
+     * 用于同步把云端更新的出生日期写回本机（保留云端记录的修改时间）。
+     */
+    fun saveBirthDate(date: String, updatedAt: Long) {
+        sp.edit()
+            .putString(KEY_BIRTH_DATE, date)
+            .putLong(KEY_BIRTH_DATE_UPDATED_AT, updatedAt.coerceAtLeast(0L))
             .apply()
     }
 
@@ -135,6 +150,7 @@ class Prefs(context: Context) {
         const val PREFS_NAME = "babycare_prefs"
         const val KEY_BABY_NAME = "baby_name"
         const val KEY_BIRTH_DATE = "birth_date"
+        const val KEY_BIRTH_DATE_UPDATED_AT = "birth_date_updated_at"
         const val KEY_CAREGIVER = "caregiver"
         const val KEY_REMINDER_ENABLED = "reminder_enabled"
         const val KEY_INTERVAL = "reminder_interval_min"
